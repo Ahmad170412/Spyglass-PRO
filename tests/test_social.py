@@ -93,11 +93,12 @@ class RegistryTest(unittest.TestCase):
     def test_bundled_platforms_register(self):
         keys = [platform["key"] for platform in registry.describe()]
         for expected in ("instagram", "mastodon", "bluesky", "github",
-                         "gitlab", "keybase"):
+                         "gitlab", "keybase", "x"):
             self.assertIn(expected, keys)
 
     def test_keyless_platforms_need_no_browser_or_login(self):
-        for key in ("mastodon", "bluesky", "github", "gitlab", "keybase"):
+        for key in ("mastodon", "bluesky", "github", "gitlab", "keybase",
+                    "x"):
             platform = registry.get(key)
             self.assertEqual(platform.login, "none")
             self.assertFalse(platform.browser)
@@ -107,10 +108,18 @@ class RegistryTest(unittest.TestCase):
         self.assertIsNone(registry.get("myspace"))
         self.assertIsNone(registry.get(""))
 
-    def test_removed_platforms_are_not_registered(self):
-        """X support was removed; the key must not come back through a stale import."""
-        self.assertIsNone(registry.get("x"))
-        self.assertNotIn("x", [platform["key"] for platform in registry.describe()])
+    def test_x_advertises_the_timeline_the_embed_backend_returns(self):
+        """Capabilities are what the panel can actually fill.
+
+        The embed backend returns the account's posts alongside the profile,
+        so ``posts`` is honest here — and the follower/following *counts* are
+        named the same way every other adapter names them. The lists
+        themselves are walls, never advertised.
+        """
+        platform = registry.get("x")
+        for present in ("profile", "posts", "followers", "following",
+                        "post_count"):
+            self.assertIn(present, platform.capabilities)
 
     def test_profile_url_substitution(self):
         platform = registry.get("instagram")
@@ -1241,6 +1250,479 @@ class ReportTest(unittest.TestCase):
         self.assertIn("nothing retrieved", report.summary(result))
         result["error"] = "boom"
         self.assertIn("error", report.summary(result))
+
+
+X_USER = {
+    "id_str": "12",
+    "screen_name": "example",
+    "name": "Example User",
+    "description": "just an example",
+    "location": "Berlin",
+    "url": "https://t.co/ZEpOg6rn5L",
+    "followers_count": 1234,
+    "friends_count": 56,
+    "statuses_count": 789,
+    "verified": False,
+    "is_blue_verified": True,
+    "protected": False,
+    "created_at": "Tue Mar 21 20:50:14 +0000 2006",
+    "profile_image_url_https": "https://pbs.twimg.com/p.png",
+    "entities": {
+        "description": {"urls": [
+            {"url": "https://t.co/one", "expanded_url": "https://example.com/one"},
+        ]},
+        "url": {"urls": [
+            {"url": "https://t.co/ZEpOg6rn5L", "expanded_url": "http://primal.net/example"},
+        ]},
+    },
+}
+
+# The GraphQL/API shape nests the same person under legacy + core. One
+# normalizer has to serve both, because which shape arrives depends on the
+# path that answered.
+X_NESTED_USER = {
+    "core": {"screen_name": "example", "name": "Example User",
+             "location": "Berlin"},
+    "legacy": {
+        "description": "just an example",
+        "followers_count": 1234,
+        "friends_count": 56,
+        "statuses_count": 789,
+        "verified": True,
+        "protected": False,
+        "created_at": "Mon Jun 10 12:00:00 +0000 2013",
+        "profile_image_url_https": "https://pbs.twimg.com/p.png",
+    },
+}
+
+X_TWEET = {
+    "id_str": "1833951636005552366",
+    "permalink": "https://x.com/example/status/1833951636005552366",
+    "created_at": "Wed Sep 11 19:31:57 +0000 2024",
+    "full_text": "We reject: kings, presidents, and voting.",
+    "favorite_count": 28172,
+    "reply_count": 4117,
+    "entities": {"media": []},
+    "user": X_USER,
+}
+
+# A retweet of somebody else: the entry carries *their* user object, which
+# must never become this account's profile.
+X_FOREIGN_TWEET = dict(
+    X_TWEET,
+    id_str="1111111111111111111",
+    permalink="https://x.com/someone/status/1111111111111111111",
+    full_text="someone else's post",
+    user=dict(X_USER, screen_name="someone", name="Someone Else",
+              followers_count=99),
+)
+
+X_API_USER = {
+    "id": "783214",
+    "name": "Example User",
+    "username": "example",
+    "description": "just an example",
+    "location": "Berlin",
+    "created_at": "2013-06-10T12:00:00.000Z",
+    "verified": True,
+    "protected": False,
+    "profile_image_url": "https://pbs.twimg.com/api.png",
+    "public_metrics": {"followers_count": 1234, "following_count": 56,
+                       "tweet_count": 789},
+}
+
+
+def x_entry(tweet):
+    return {"type": "tweet", "content": {"tweet": tweet}}
+
+
+def x_props(entries):
+    return {"timeline": {"entries": entries}}
+
+
+class XNormalizeTest(unittest.TestCase):
+    def _result(self, user=None):
+        from spyglass_pro.social.platforms import x
+
+        result = schema.new_result("x", "example")
+        x.normalize(X_USER if user is None else user, result)
+        return result
+
+    def test_maps_the_flat_embed_user_object(self):
+        result = self._result()
+        self.assertTrue(result["found"])
+        self.assertEqual(result["display_name"], "Example User")
+        self.assertEqual(result["bio"], "just an example")
+        self.assertEqual(result["follower_count"], 1234)
+        self.assertEqual(result["following_count"], 56)
+        self.assertEqual(result["post_count"], 789)
+        self.assertIs(result["verified"], False)
+        self.assertEqual(result["location"], "Berlin")
+        self.assertEqual(result["avatar_url"], "https://pbs.twimg.com/p.png")
+
+    def test_maps_the_nested_graphql_user_object(self):
+        """Both shapes arrive depending on the path; both must land."""
+        result = self._result(X_NESTED_USER)
+        self.assertEqual(result["display_name"], "Example User")
+        self.assertEqual(result["follower_count"], 1234)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["joined"], "2013-06-10T12:00:00+00:00")
+
+    def test_handle_comes_from_the_user_object(self):
+        self.assertEqual(self._result()["handle"], "example")
+
+    def test_join_date_is_iso_not_twitters_dialect(self):
+        self.assertEqual(self._result()["joined"], "2006-03-21T20:50:14+00:00")
+
+    def test_unparseable_join_date_passes_through_rather_than_vanishing(self):
+        user = {"screen_name": "example", "created_at": "sometime in 2013"}
+        self.assertEqual(self._result(user)["joined"], "sometime in 2013")
+
+    def test_bio_links_drop_the_t_co_shortlink_duplicate(self):
+        """X ships the short link *and* its expansion; keeping both doubles
+        every profile link in the report."""
+        links = self._result()["external_links"]
+        self.assertEqual(links, ["https://example.com/one",
+                                 "http://primal.net/example"])
+        self.assertNotIn("https://t.co/ZEpOg6rn5L", links)
+
+    def test_missing_follower_count_is_noted_not_zeroed(self):
+        result = self._result({"screen_name": "example"})
+        self.assertIsNone(result["follower_count"])
+        self.assertTrue(any("follower count not present" in n
+                            for n in result["notes"]))
+
+    def test_no_user_object_is_not_found(self):
+        """An absent user and a user with no fields must not look alike."""
+        self.assertFalse(self._result({})["found"])
+
+
+class XTimelineTest(unittest.TestCase):
+    """The embed backend carries the profile on its timeline entries."""
+
+    def _result(self, entries, handle="example"):
+        from spyglass_pro.social.platforms import x
+
+        result = schema.new_result("x", handle)
+        found = x.normalize_timeline(x_props(entries), handle, result)
+        return found, result
+
+    def test_reads_the_profile_and_posts_from_one_page(self):
+        found, result = self._result([x_entry(X_TWEET)])
+        self.assertTrue(found)
+        self.assertEqual(result["display_name"], "Example User")
+        self.assertEqual(len(result["posts"]), 1)
+
+    def test_post_fields_map_onto_the_shared_post_shape(self):
+        _, result = self._result([x_entry(X_TWEET)])
+        (post,) = result["posts"]
+        self.assertEqual(post["id"], "1833951636005552366")
+        self.assertEqual(post["url"],
+                         "https://x.com/example/status/1833951636005552366")
+        self.assertEqual(post["caption"], "We reject: kings, presidents, and voting.")
+        self.assertEqual(post["likes"], 28172)
+        self.assertEqual(post["comments"], 4117)
+        self.assertEqual(post["timestamp"], "2024-09-11T19:31:57+00:00")
+        self.assertIsNone(post["media_type"])
+
+    def test_media_is_labelled_when_the_tweet_carries_it(self):
+        tweet = dict(X_TWEET, entities={"media": [{"type": "photo"}]})
+        _, result = self._result([x_entry(tweet)])
+        self.assertEqual(result["posts"][0]["media_type"], "media")
+
+    def test_retweets_of_other_accounts_are_not_this_accounts_posts(self):
+        found, result = self._result([x_entry(X_TWEET),
+                                      x_entry(X_FOREIGN_TWEET)])
+        self.assertTrue(found)
+        self.assertEqual(len(result["posts"]), 1)
+        self.assertEqual(result["posts"][0]["id"], "1833951636005552366")
+        # ...and their user object never becomes the profile.
+        self.assertEqual(result["follower_count"], 1234)
+
+    def test_duplicate_entries_are_counted_once(self):
+        _, result = self._result([x_entry(X_TWEET), x_entry(dict(X_TWEET))])
+        self.assertEqual(len(result["posts"]), 1)
+
+    def test_posts_are_capped_at_the_shared_window(self):
+        """CHECK AGAIN compares like with like, so the window is the same 40
+        the browser sessions use."""
+        from spyglass_pro.social.platforms import x
+
+        tweets = [dict(X_TWEET, id_str=str(1000 + i)) for i in range(45)]
+        _, result = self._result([x_entry(t) for t in tweets])
+        self.assertEqual(len(result["posts"]), x._MAX_POSTS)
+
+    def test_no_entry_by_the_requested_handle_is_a_miss(self):
+        """An account with no visible posts cannot be read here — that is a
+        refusal, not an empty profile."""
+        found, result = self._result([x_entry(X_FOREIGN_TWEET)])
+        self.assertFalse(found)
+        self.assertFalse(result["found"])
+
+    def test_empty_timeline_is_a_miss(self):
+        found, result = self._result([])
+        self.assertFalse(found)
+        self.assertFalse(result["found"])
+
+
+class XPagePropsTest(unittest.TestCase):
+    def test_extracts_the_page_data(self):
+        from spyglass_pro.social.platforms import x
+
+        html = ('<html><script id="__NEXT_DATA__" type="application/json">'
+                '{"props": {"pageProps": {"timeline": {"entries": []}}}}'
+                '</script></html>')
+        self.assertEqual(x._page_props(html), {"timeline": {"entries": []}})
+
+    def test_a_page_without_the_blob_is_none(self):
+        from spyglass_pro.social.platforms import x
+
+        self.assertIsNone(x._page_props("<html>challenge</html>"))
+
+    def test_malformed_json_is_none_rather_than_an_exception(self):
+        from spyglass_pro.social.platforms import x
+
+        html = ('<script id="__NEXT_DATA__" type="application/json">'
+                '{not json</script>')
+        self.assertIsNone(x._page_props(html))
+
+
+class _StubResponse:
+    def __init__(self, status_code=200, text=""):
+        self.status_code = status_code
+        self.text = text
+
+    def json(self):
+        import json
+
+        return json.loads(self.text)
+
+
+class _StubClient:
+    """Just enough of httpx.Client for one GET."""
+
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return self.response
+
+
+class XEmbedTest(unittest.TestCase):
+    def _embed(self, response):
+        from spyglass_pro.social.platforms import x
+
+        client = _StubClient(response)
+        result = schema.new_result("x", "example")
+        return x._embed(client, "example", result), result, client
+
+    def test_a_good_page_fills_the_profile_and_the_posts(self):
+        import json
+
+        from spyglass_pro.social.platforms import x
+
+        props = {"timeline": {"entries": [x_entry(X_TWEET)]}}
+        html = ('<script id="__NEXT_DATA__" type="application/json">'
+                + json.dumps({"props": {"pageProps": props}})
+                + '</script>')
+        ok, result, client = self._embed(_StubResponse(200, html))
+        self.assertTrue(ok)
+        self.assertEqual(result["follower_count"], 1234)
+        self.assertEqual(len(result["posts"]), 1)
+        self.assertIn("screen-name/example", client.calls[0][0])
+        self.assertIn(x._EMBED.format(handle="example"), client.calls[0][0])
+
+    def test_a_rate_limit_is_named_not_mistaken_for_a_missing_account(self):
+        """The endpoint 429s after a handful of reads. Reporting that as "no
+        such account" would be a lie the operator cannot untangle."""
+        ok, result, _ = self._embed(_StubResponse(429, ""))
+        self.assertFalse(ok)
+        notes = " ".join(result["notes"])
+        self.assertIn("rate-limited", notes)
+        self.assertIn("429", notes)
+        self.assertNotIn("does not exist", notes)
+
+    def test_a_changed_response_shape_is_reported_as_such(self):
+        ok, result, _ = self._embed(_StubResponse(200, "<html>challenge</html>"))
+        self.assertFalse(ok)
+        self.assertIn("shape changed", " ".join(result["notes"]))
+
+    def test_an_unknown_account_names_the_alternatives(self):
+        import json
+
+        props = {"timeline": {"entries": [x_entry(X_FOREIGN_TWEET)]}}
+        html = ('<script id="__NEXT_DATA__" type="application/json">'
+                + json.dumps({"props": {"pageProps": props}})
+                + '</script>')
+        ok, result, _ = self._embed(_StubResponse(200, html))
+        self.assertFalse(ok)
+        notes = " ".join(result["notes"])
+        self.assertIn("no entry authored by @example", notes)
+        self.assertIn("SPYGLASS_X_TOKEN", notes)
+
+
+class XCollectTest(unittest.TestCase):
+    """Collect-level honesty: what a resolved profile still cannot see."""
+
+    def _collect(self, embed=True, official=False):
+        from unittest import mock
+
+        from spyglass_pro.social.platforms import x
+
+        result = schema.new_result("x", "example")
+
+        def fake_embed(client, handle, result):
+            if embed:
+                result["source"] = "embed timeline"
+                result["found"] = True
+                result["posts"] = [{"id": "1"}]
+            return embed
+
+        def fake_official(client, handle, result):
+            if official:
+                result["source"] = "api_v2"
+                result["found"] = True
+            return official
+
+        with mock.patch.object(x.httpx, "Client"), \
+                mock.patch.object(x, "_embed", side_effect=fake_embed), \
+                mock.patch.object(x, "_official", side_effect=fake_official):
+            x.collect(None, {}, "example", result)
+        return result
+
+    def test_the_keyless_path_walls_only_the_lists(self):
+        result = self._collect()
+        self.assertEqual(result["source"], "embed timeline")
+        self.assertTrue(result["found"])
+        self.assertIn("followers", result["walls"])
+        self.assertIn("following", result["walls"])
+        self.assertNotIn("posts", result["walls"])
+
+    def test_the_api_path_walls_the_posts_it_cannot_return(self):
+        result = self._collect(embed=False, official=True)
+        self.assertEqual(result["source"], "api_v2")
+        self.assertIn("posts", result["walls"])
+        self.assertIn("no timeline", result["walls"]["posts"]["why"])
+
+    def test_the_lists_are_always_walls(self):
+        for embed, official in ((True, False), (False, True)):
+            result = self._collect(embed=embed, official=official)
+            for kind in ("followers", "following"):
+                self.assertIn(kind, result["walls"])
+                self.assertTrue(result["walls"][kind]["why"])
+
+    def test_neither_path_answering_is_an_error_not_an_empty_profile(self):
+        result = self._collect(embed=False, official=False)
+        self.assertFalse(result["found"])
+        self.assertIn("no readable profile", result["error"])
+        self.assertIn("SPYGLASS_X_TOKEN", result["error"])
+
+
+class XHandleTest(unittest.TestCase):
+    """Handles are validated locally so a typo never spends a request."""
+
+    def _collect(self, handle):
+        from unittest import mock
+
+        from spyglass_pro.social.platforms import x
+
+        result = schema.new_result("x", handle)
+        with mock.patch.object(x.httpx, "Client") as client:
+            x.collect(None, {}, handle, result)
+        client.assert_not_called()
+        return result
+
+    def test_valid_handles_pass_the_regex(self):
+        from spyglass_pro.social.platforms import x
+
+        for handle in ("x", "jack", "user_1", "A" * 15):
+            self.assertTrue(x._HANDLE_RE.fullmatch(handle), handle)
+
+    def test_invalid_handles_never_reach_the_network(self):
+        for handle in ("", "A" * 16, "jack dorsey", "jack-dorsey",
+                       "user@example.com", "https://x.com/jack"):
+            self.assertFalse(self._collect(handle)["found"])
+        self.assertIn("not a valid X handle",
+                      self._collect("user@example.com")["error"])
+
+    def test_a_leading_at_sign_is_stripped(self):
+        from unittest import mock
+
+        from spyglass_pro.social.platforms import x
+
+        result = schema.new_result("x", "@jack")
+        with mock.patch.object(x.httpx, "Client"), \
+                mock.patch.object(x, "_embed", return_value=False), \
+                mock.patch.object(x, "_official", return_value=False):
+            x.collect(None, {}, "@jack", result)
+        self.assertEqual(result["handle"], "jack")
+
+
+class XApiUserTest(unittest.TestCase):
+    def _result(self, user=None):
+        from spyglass_pro.social.platforms import x
+
+        result = schema.new_result("x", "example")
+        x.normalize_api_user(X_API_USER if user is None else user, result)
+        return result
+
+    def test_uses_public_metrics(self):
+        result = self._result()
+        self.assertEqual(result["follower_count"], 1234)
+        self.assertEqual(result["following_count"], 56)
+        self.assertEqual(result["post_count"], 789)
+        self.assertTrue(result["verified"])
+
+    def test_profile_url_is_derived_from_the_username(self):
+        self.assertEqual(self._result()["url"], "https://x.com/example")
+
+    def test_iso_join_date_is_kept_as_is(self):
+        self.assertEqual(self._result()["joined"],
+                         "2013-06-10T12:00:00.000Z")
+
+
+class XTokenTest(unittest.TestCase):
+    """SPYGLASS_X_TOKEN is the documented fallback, and optional."""
+
+    def test_without_a_token_the_api_path_is_skipped_entirely(self):
+        from unittest import mock
+
+        from spyglass_pro.social.platforms import x
+
+        result = schema.new_result("x", "example")
+        client = _StubClient(_StubResponse(200, "{}"))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPYGLASS_X_TOKEN", None)
+            self.assertFalse(x._official(client, "example", result))
+        self.assertEqual(client.calls, [])
+
+    def test_a_token_produces_a_profile(self):
+        import json
+        from unittest import mock
+
+        from spyglass_pro.social.platforms import x
+
+        result = schema.new_result("x", "example")
+        client = _StubClient(_StubResponse(200, json.dumps({"data": X_API_USER})))
+        with mock.patch.dict(os.environ, {"SPYGLASS_X_TOKEN": "tok"}):
+            self.assertTrue(x._official(client, "example", result))
+        self.assertEqual(result["source"], "api_v2")
+        self.assertEqual(result["follower_count"], 1234)
+
+    def test_a_rejected_token_is_a_note_not_a_hard_failure(self):
+        from unittest import mock
+
+        from spyglass_pro.social.platforms import x
+
+        result = schema.new_result("x", "example")
+        client = _StubClient(_StubResponse(403, '{"title": "Forbidden"}'))
+        with mock.patch.dict(os.environ, {"SPYGLASS_X_TOKEN": "stale"}):
+            self.assertFalse(x._official(client, "example", result))
+        notes = " ".join(result["notes"])
+        self.assertIn("403", notes)
+        self.assertIn("SPYGLASS_X_TOKEN", notes)
 
 
 if __name__ == "__main__":

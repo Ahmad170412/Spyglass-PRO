@@ -204,20 +204,111 @@ class RunnerInputTest(unittest.TestCase):
         self.assertIn("error", r)
         self.assertIn("at least one", r["error"])
 
-    def test_optional_instagram_leg_runs_when_supplied(self):
-        """The Instagram leg runs; the deleted IP/Lens engines have no
-        dispatch left, even when an `ip` key is present in the payload."""
+    def test_one_leg_with_no_anchor_is_refused(self):
+        """A single account described alone is a profile lookup, not an
+        investigation: nothing corroborates it, so the model would be one
+        account asserted to be somebody."""
+        from spyglass_pro import runner
+        with mock.patch.object(inv, "investigate") as engine, \
+             mock.patch.object(runner, "run_social") as social:
+            r = runner.run_investigate({
+                "social": [{"platform": "x", "handle": "analyst"}]})
+        self.assertIn("error", r)
+        self.assertIn("2 social legs", r["error"])
+        engine.assert_not_called()
+        social.assert_not_called()
+
+    def test_two_legs_and_no_anchor_run_a_profile_only_model(self):
+        from spyglass_pro import runner
+        with mock.patch.object(inv, "investigate",
+                               return_value={"entities": {}, "correlations": []}), \
+             mock.patch.object(
+                runner, "run_social",
+                side_effect=lambda p, h, o, **k: {"platform": p, "handle": h,
+                                                  "found": True,
+                                                  "display_name": h.title()}) as social:
+            r = runner.run_investigate({
+                "social": [{"platform": "x", "handle": "analyst"},
+                           {"platform": "keybase", "handle": "analyst"}]})
+        self.assertEqual([c[0][:2] for c in social.call_args_list],
+                         [("x", "analyst"), ("keybase", "analyst")])
+        self.assertNotIn("error", r)
+        self.assertEqual(r["person"]["schema"], "spyglass.person/1")
+        self.assertEqual(len(r["person"]["accounts"]), 2)
+        self.assertTrue(any("No anchor input" in note
+                            for note in r["person"]["notes"]))
+        # The case title names what the run covered, not an empty string.
+        self.assertIn("@analyst (x)", r["summary"])
+        self.assertEqual(r["normalized"]["target"], "@analyst (x), @analyst (keybase)")
+        self.assertTrue(any("no anchor input" in line for line in r["progress"]))
+
+    def test_a_leg_with_no_handle_cannot_satisfy_the_two_leg_gate(self):
+        from spyglass_pro import runner
+        r = runner.run_investigate({
+            "social": [{"platform": "x", "handle": "analyst"},
+                       {"platform": "keybase", "handle": ""}]})
+        self.assertIn("error", r)
+
+    def test_social_legs_run_for_every_platform(self):
+        """Any registered platform can feed the person model; the deleted
+        IP/Lens engines have no dispatch left, even with an `ip` key."""
         from spyglass_pro import runner
         self.assertFalse(hasattr(runner, "run_lens"))
         with mock.patch.object(inv, "investigate",
                                return_value={"entities": {}, "correlations": []}), \
-             mock.patch.object(runner, "run_social", return_value={"ok": "insta"}) as social:
-            r = runner.run_investigate({"website": "example.com",
-                                        "ip": "8.8.8.8", "insta": "instagram"})
-        # The Instagram leg now shares the one social code path.
-        self.assertEqual(social.call_args[0][:2], ("instagram", "instagram"))
+             mock.patch.object(runner, "run_social",
+                               side_effect=lambda p, h, o, **k: {"platform": p,
+                                                                 "handle": h}) as social:
+            r = runner.run_investigate({
+                "website": "example.com", "ip": "8.8.8.8",
+                "social": [{"platform": "x", "handle": "@analyst"},
+                           {"platform": "keybase", "handle": "analyst"}]})
+        self.assertEqual([c[0][:2] for c in social.call_args_list],
+                         [("x", "analyst"), ("keybase", "analyst")])
+        self.assertEqual([leg["platform"] for leg in r["social"]], ["x", "keybase"])
         self.assertNotIn("ip_recon", r)
-        self.assertEqual(r["social"], {"ok": "insta"})
+
+    def test_unknown_platform_and_bad_handle_are_skipped(self):
+        from spyglass_pro import runner
+        with mock.patch.object(inv, "investigate",
+                               return_value={"entities": {}, "correlations": []}), \
+             mock.patch.object(runner, "run_social") as social:
+            r = runner.run_investigate({
+                "email": "a@x.com",
+                "social": [{"platform": "myspace", "handle": "a"},
+                           {"platform": "x", "handle": "two words"}]})
+        social.assert_not_called()
+        self.assertNotIn("social", r)
+        self.assertTrue(any("unknown platform" in line for line in r["progress"]))
+
+    def test_failed_leg_stays_a_wall(self):
+        from spyglass_pro import runner
+        with mock.patch.object(inv, "investigate",
+                               return_value={"entities": {}, "correlations": []}), \
+             mock.patch.object(runner, "run_social",
+                               return_value={"platform": "x", "error": "429"}):
+            r = runner.run_investigate({"email": "a@x.com",
+                                        "social": [{"platform": "x", "handle": "a"}]})
+        self.assertEqual(r["social"], [{"platform": "x", "error": "429"}])
+        self.assertTrue(any("social leg failed" in note for note in r["person"]["notes"]))
+
+    def test_tracked_target_reads_the_snapshot_without_a_request(self):
+        from spyglass_pro import runner
+        stored = {"platform": "bluesky", "handle": "a.bsky.social", "found": True,
+                  "display_name": "Analyst", "proven_links": [], "external_links": []}
+        with mock.patch.object(inv, "investigate",
+                               return_value={"entities": {}, "correlations": []}), \
+             mock.patch("spyglass_pro.social.tracking.get_target",
+                        return_value={"platform": "bluesky", "handle": "a.bsky.social"}), \
+             mock.patch("spyglass_pro.social.tracking.latest_snapshot",
+                        return_value=stored) as snapshot, \
+             mock.patch.object(runner, "run_social") as social:
+            r = runner.run_investigate({"email": "a@x.com",
+                                        "social": [{"platform": "bluesky", "target_id": 7}]})
+        social.assert_not_called()
+        snapshot.assert_called_once_with(7)
+        self.assertEqual(r["social"][0]["source"], "snapshot")
+        self.assertEqual(r["person"]["names"][0]["value"], "Analyst")
 
     def test_optional_legs_absent_by_default(self):
         from spyglass_pro import runner

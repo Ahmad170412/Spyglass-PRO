@@ -1,4 +1,5 @@
 import importlib
+import ipaddress
 import json
 import os
 import secrets
@@ -21,6 +22,11 @@ app.config["SECRET_KEY"] = os.environ.get("SPYGLASS_PRO_SECRET") or secrets.toke
 # only re-checks mtimes on request — it does not enable the debug console.
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+# Every route takes an identifier, a proxy URL or a settings value — none of
+# them takes a file. A body ceiling therefore costs nothing legitimate and
+# removes the cheapest memory exhaustion there is: one request with a huge
+# JSON document. Werkzeug answers 413 above it.
+app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 
 # Proxy URLs accepted by /api/proxy. Anything else (file://, gopher://,
 # junk with control characters, ...) is rejected before it reaches the
@@ -184,6 +190,75 @@ def _authorized():
     return secrets.compare_digest(supplied.encode(), token.encode())
 
 
+# ─── Failed-token throttle ─────────────────────────────────────
+#
+# The token is the only credential this app has, and an unlimited number of
+# guesses is what makes a password-shaped secret weak. Loopback clients are
+# exempt on purpose: a local process that can reach the port can already read
+# this process's environment (and the vault), so throttling it would only
+# inconvenience the operator — the gate exists for the network, not for the
+# machine itself.
+_AUTH_WINDOW = 60.0         # a failure older than this no longer counts
+_AUTH_MAX_FAILURES = 10     # failures per window before the door closes
+_AUTH_TRACKED_MAX = 1024    # distinct source addresses remembered
+_AUTH_LOCK = threading.Lock()
+_AUTH_FAILURES: dict[str, list[float]] = {}
+
+
+def _auth_key():
+    """Client identity for the throttle: the peer address, never a header."""
+    return (request.remote_addr or "?").strip()
+
+
+def _is_local_request():
+    """True when the request came from loopback (see the note above)."""
+    try:
+        return ipaddress.ip_address(_auth_key()).is_loopback
+    except ValueError:
+        # A unix-socket or proxied peer with no parseable address is treated
+        # as remote: an unknown origin gets the stricter treatment.
+        return False
+
+
+def _auth_hits(key, now):
+    """Failures for ``key`` still inside the window, pruned in place."""
+    hits = [t for t in _AUTH_FAILURES.get(key, []) if now - t < _AUTH_WINDOW]
+    if hits:
+        _AUTH_FAILURES[key] = hits
+    else:
+        _AUTH_FAILURES.pop(key, None)
+    return hits
+
+
+def _auth_throttled():
+    """True once this client has spent its failed-token budget."""
+    now = time.time()
+    with _AUTH_LOCK:
+        return len(_auth_hits(_auth_key(), now)) >= _AUTH_MAX_FAILURES
+
+
+def _auth_failed():
+    """Record one rejected token for this client."""
+    now = time.time()
+    with _AUTH_LOCK:
+        key = _auth_key()
+        hits = _auth_hits(key, now)
+        hits.append(now)
+        _AUTH_FAILURES[key] = hits[-(_AUTH_MAX_FAILURES + 1):]
+        if len(_AUTH_FAILURES) > _AUTH_TRACKED_MAX:
+            # Bounded state: an attacker spraying source addresses must not
+            # grow this dict without limit. Clearing only forgets counts that
+            # are about to age out anyway.
+            _AUTH_FAILURES.clear()
+            _AUTH_FAILURES[key] = hits[-1:]
+
+
+def _auth_succeeded():
+    """A correct token wipes this client's failures."""
+    with _AUTH_LOCK:
+        _AUTH_FAILURES.pop(_auth_key(), None)
+
+
 # Names a browser may use to reach the dashboard when it runs without a
 # token. DNS rebinding points an attacker's own domain at 127.0.0.1, so the
 # rebound request carries that domain as ``Host`` and looks same-origin to
@@ -264,8 +339,19 @@ def _gate_request():
     if not _host_allowed():
         return jsonify({"error": "host not allowed: set SPYGLASS_PRO_ALLOWED_HOSTS "
                                   "to permit it"}), 400
+    token_set = bool(os.environ.get("SPYGLASS_PRO_TOKEN"))
+    throttled_client = token_set and not _is_local_request()
+    # Checked *before* the comparison: a limit that still evaluates every
+    # guess would only slow the responses down, not the guessing.
+    if throttled_client and _auth_throttled():
+        return jsonify({"error": "too many failed token attempts — retry "
+                                  "in a minute"}), 429
     if not _authorized():
+        if throttled_client:
+            _auth_failed()
         return jsonify({"error": "unauthorized: set SPYGLASS_PRO_TOKEN and send it as a Bearer token"}), 401
+    if token_set:
+        _auth_succeeded()
 
 
 @app.after_request

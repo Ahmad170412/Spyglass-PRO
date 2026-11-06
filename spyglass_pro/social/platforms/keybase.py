@@ -150,6 +150,10 @@ def normalize(profile: dict, result: dict) -> None:
             links.append(link)
     if links:
         set_fields(result, external_links=links)
+        # Provenance the person model needs: these links are signed, so they
+        # are evidence, not a claim the account holder typed. Every other
+        # adapter's external links are the latter.
+        result["proven_links"] = list(links)
         add_note(result, f"{len(links)} proven identity proof(s) on file "
                          "(Keybase-signed, not just claimed)")
     else:

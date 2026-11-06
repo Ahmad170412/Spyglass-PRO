@@ -260,6 +260,29 @@ console.log('== results wire up the facts block ==');
   }
 })();
 
+console.log('== copy JSON works under the CSP ==');
+(function () {
+  /* The response sets script-src 'self' with no 'unsafe-inline', so an
+     inline onclick never runs. The button must be wired by delegation and
+     name the card whose raw JSON it copies. */
+  const realGet = sandbox.document.getElementById;
+  const box = { innerHTML: '',
+                insertAdjacentHTML(pos, html) { this.innerHTML += html; } };
+  const nodes = { cardCopy: box };
+  sandbox.document.getElementById = (id) => nodes[id] || null;
+  try {
+    sandbox.displayResults('cardCopy', { summary: 'x', foo: 1 }, false, 'email');
+    check('the copy button carries no inline handler',
+      !box.innerHTML.includes('onclick='), '');
+    check('the copy button names its container',
+      box.innerHTML.includes('data-copy-id="cardCopy"'), '');
+    check('raw JSON is marked so the copier finds the right one',
+      box.innerHTML.includes('data-raw-json'), '');
+  } finally {
+    sandbox.document.getElementById = realGet;
+  }
+})();
+
 console.log('== dossier filename ==');
 sandbox.lastDossier = { target: '../../etc/passwd' };
 check('dossier filename strips path traversal',
@@ -270,53 +293,32 @@ check('dossier filename is JSON for the target',
   sandbox.dossierFilename().endsWith('.json') && sandbox.dossierFilename().includes('user'),
   sandbox.dossierFilename());
 
-console.log('== keyless tabs hide browser options ==');
+console.log('== platform capability line ==');
 (function () {
   const realGet = sandbox.document.getElementById;
-  const labels = [{ style: {} }, { style: {} }, { style: {} }];
-  const form = { querySelectorAll: (sel) => (sel === '[data-browser-only]' ? labels : []) };
-  const burnerRow = { style: {} };
   const caps = { textContent: '' };
-  sandbox.document.getElementById = (id) => (
-    id === 'form-social' ? form : id === 'burnerRow' ? burnerRow
-    : id === 'socialCaps' ? caps : null);
+  sandbox.document.getElementById = (id) => (id === 'socialCaps' ? caps : null);
   try {
     const list = [
-      { key: 'instagram', label: 'Instagram', login: 'instacloak', browser: true, capabilities: [] },
-      { key: 'mastodon', label: 'Mastodon', login: 'none', browser: false, capabilities: [] },
-      { key: 'bluesky', label: 'Bluesky', login: 'none', browser: false, capabilities: [] },
-      { key: 'github', label: 'GitHub', login: 'none', browser: false, capabilities: [] },
-      { key: 'gitlab', label: 'GitLab', login: 'none', browser: false, capabilities: [] },
-      { key: 'keybase', label: 'Keybase', login: 'none', browser: false, capabilities: [] },
+      { key: 'instagram', label: 'Instagram', login: 'instacloak', browser: true, capabilities: ['profile', 'bio'] },
+      { key: 'mastodon', label: 'Mastodon', login: 'none', browser: false, capabilities: ['profile', 'posts'] },
+      { key: 'x', label: 'X', login: 'none', browser: false, capabilities: ['profile', 'posts'] },
     ];
     sandbox.showCaps(list, 'mastodon');
-    check('keyless tab hides headless/deep/media',
-      labels.every((l) => l.style.display === 'none'), JSON.stringify(labels.map((l) => l.style.display)));
+    check('a keyless tab says it needs no browser',
+      caps.textContent.includes('keyless') && caps.textContent.includes('profile, posts'),
+      caps.textContent);
     sandbox.showCaps(list, 'instagram');
-    check('instagram tab keeps browser options',
-      labels.every((l) => l.style.display === ''), JSON.stringify(labels.map((l) => l.style.display)));
-    sandbox.showCaps(list, 'bluesky');
-    /* The burner moved to Settings (account config, not target config):
-       the social form has no burner row, so showCaps must leave any
-       stale reference untouched rather than toggle a ghost control. */
-    check('the burner row is gone: showCaps leaves it alone',
-      burnerRow.style.display === undefined, String(burnerRow.style.display));
-    sandbox.showCaps(list, 'github');
-    check('new keyless tab behaves like the others',
-      labels.every((l) => l.style.display === 'none')
-      && caps.textContent.includes('keyless'), caps.textContent);
-    sandbox.showCaps(list, 'gitlab');
-    check('gitlab behaves like every other keyless tab',
-      labels.every((l) => l.style.display === 'none')
-      && !caps.textContent.includes('not in this server'), caps.textContent);
-    sandbox.showCaps(list, 'keybase');
-    check('keybase behaves like every other keyless tab',
-      labels.every((l) => l.style.display === 'none')
+    check('a burner tab says the burner unlocks more',
+      caps.textContent.includes('burner login supported')
+      && !caps.textContent.includes('keyless'), caps.textContent);
+    sandbox.showCaps(list, 'x');
+    check('a new keyless tab reads like the others',
+      caps.textContent.includes('keyless')
       && !caps.textContent.includes('not in this server'), caps.textContent);
     sandbox.showCaps(list, 'no-such-platform');
-    check('platform unknown to the server names the gap and hides browser options',
-      caps.textContent.includes('not in this server') && labels.every((l) => l.style.display === 'none'),
-      caps.textContent);
+    check('a platform unknown to the server names the gap',
+      caps.textContent.includes('not in this server'), caps.textContent);
     check('the gap message is a reason, not a blank', caps.textContent.length > 40, caps.textContent);
   } finally {
     sandbox.document.getElementById = realGet;
@@ -327,9 +329,7 @@ console.log('== keyless tabs hide browser options ==');
   const fields = {
     socialPlatform: { value: 'instagram' },
     socialPlatformName: { textContent: '' },
-    socialHandle: { placeholder: '' },
     socialCaps: { textContent: '' },
-    burnerRow: { style: {} },
   };
   sandbox.document.getElementById = (id) => fields[id] || null;
   const realFetch = sandbox.fetch;
@@ -339,24 +339,20 @@ console.log('== keyless tabs hide browser options ==');
     sandbox.selectSocialPlatform('mastodon');
     check('tab sets the hidden field', fields.socialPlatform.value === 'mastodon', fields.socialPlatform.value);
     check('tab updates the name line', fields.socialPlatformName.textContent === 'Mastodon', fields.socialPlatformName.textContent);
-    check('tab rewrites the placeholder', fields.socialHandle.placeholder.includes('instance'), fields.socialHandle.placeholder);
     sandbox.selectSocialPlatform('github');
-    check('a click on a platform the registry has not answered for still wins the form',
+    check('a click on a platform the registry has not answered for still wins the tab',
       fields.socialPlatform.value === 'github'
-      && fields.socialPlatformName.textContent === 'GitHub'
-      && fields.socialHandle.placeholder.includes('github'),
+      && fields.socialPlatformName.textContent === 'GitHub',
       fields.socialPlatform.value + ' / ' + fields.socialPlatformName.textContent);
-    sandbox.selectSocialPlatform('gitlab');
-    check('gitlab click wins the form without a registry answer',
-      fields.socialPlatform.value === 'gitlab'
-      && fields.socialPlatformName.textContent === 'GitLab'
-      && fields.socialHandle.placeholder.includes('gitlab'),
+    sandbox.selectSocialPlatform('x');
+    check('a keyless tab the registry has not answered for still wins the tab',
+      fields.socialPlatform.value === 'x'
+      && fields.socialPlatformName.textContent === 'X',
       fields.socialPlatform.value + ' / ' + fields.socialPlatformName.textContent);
     sandbox.selectSocialPlatform('keybase');
-    check('keybase click wins the form without a registry answer',
+    check('keybase click wins the tab without a registry answer',
       fields.socialPlatform.value === 'keybase'
-      && fields.socialPlatformName.textContent === 'Keybase'
-      && fields.socialHandle.placeholder.includes('keybase'),
+      && fields.socialPlatformName.textContent === 'Keybase',
       fields.socialPlatform.value + ' / ' + fields.socialPlatformName.textContent);
   } finally {
     sandbox.document.getElementById = realGet;
@@ -943,25 +939,24 @@ const targetFlowTest = (async function () {
   check('a recorded baseline reads as a state, not an engine refusal',
     oneCheck.includes('Baseline recorded') && !oneCheck.includes('diff-none'), oneCheck);
 
-  console.log('== check payload: options in, burner only where a login exists ==');
+  console.log('== check payload: burner plus the three collection options ==');
   const realGet = sandbox.document.getElementById;
   const realFetch = sandbox.fetch;
   const realMeta = sandbox.SOCIAL_META;
-  const formEl = {
-    querySelectorAll: (sel) => (sel === '[data-flag]' ? [
-      { type: 'checkbox', checked: true, getAttribute: () => 'deep' },
-      { type: 'checkbox', checked: false, getAttribute: () => 'store' },
-    ] : []),
+  const boxes = {
+    socialOptHeadless: { checked: false },
+    socialOptDeep: { checked: true },
+    socialOptMedia: { checked: true },
   };
-  sandbox.document.getElementById = (id) => (id === 'form-social' ? formEl : null);
+  sandbox.document.getElementById = () => null;
   sandbox.SOCIAL_META = {
     instagram: { browser: true, login: 'instacloak' },
     bluesky: { browser: false, login: 'none' },
   };
   try {
     const plain = sandbox.buildCheckPayload('bluesky');
-    check('checked options ride the payload',
-      plain.deep === '1' && plain.store === undefined, JSON.stringify(plain));
+    check('a keyless check carries no collection options',
+      Object.keys(plain).length === 0, JSON.stringify(plain));
     check('no burner is attached without a stored login',
       plain.burner_enabled === undefined, JSON.stringify(plain));
     sandbox.localStorage.getItem = (k) => (
@@ -975,11 +970,62 @@ const targetFlowTest = (async function () {
     const keyless = sandbox.buildCheckPayload('bluesky');
     check('the burner stays off keyless tabs even when configured',
       keyless.burner_enabled === undefined, JSON.stringify(keyless));
+
+    /* With the controls on the page, the three keys the harness reads ride
+       the payload — and only for a platform that has a session to configure. */
+    sandbox.document.getElementById = (id) => boxes[id] || null;
+    const headed = sandbox.buildCheckPayload('instagram');
+    check('a browser platform carries headless/deep/media',
+      headed.headless === '' && headed.deep === '1' && headed.media === '1',
+      JSON.stringify(headed));
+    const keylessOpts = sandbox.buildCheckPayload('bluesky');
+    check('a keyless platform still gets none of them',
+      keylessOpts.headless === undefined && keylessOpts.deep === undefined
+      && keylessOpts.media === undefined, JSON.stringify(keylessOpts));
   } finally {
     sandbox.document.getElementById = realGet;
     sandbox.fetch = realFetch;
     sandbox.SOCIAL_META = realMeta;
     sandbox.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  }
+
+  console.log('== investigation legs are pairs, not fields ==');
+  {
+    const row = (platform, handle) => ({
+      querySelector: (sel) => sel.indexOf('platform') !== -1
+        ? { value: platform } : { value: handle },
+    });
+    const legs = sandbox.socialLegsPayload([
+      row('x', ' @analyst '),
+      row('keybase', 'analyst'),
+      row('', 'orphan'),          // no platform: not a leg
+      row('github', '   '),       // no handle: not a leg
+      row('', ''),
+    ]);
+    check('two filled rows become two legs', legs.length === 2,
+      JSON.stringify(legs));
+    check('the handle is trimmed and un-@ed, the platform lowercased',
+      legs[0].platform === 'x' && legs[0].handle === 'analyst',
+      JSON.stringify(legs[0]));
+    check('a row missing a platform or a handle is not a leg',
+      !legs.some((leg) => !leg.platform || !leg.handle), JSON.stringify(legs));
+    check('junk rows cannot throw the payload builder',
+      sandbox.socialLegsPayload([null, {}, { querySelector: () => null }]).length === 0);
+  }
+
+  console.log('== collection options follow the registry ==');
+  const optRow = { hidden: true, getAttribute: () => null };
+  const realGetRow = sandbox.document.getElementById;
+  sandbox.document.getElementById = (id) => (id === 'socialOpts' ? optRow : null);
+  try {
+    sandbox.syncCheckOptions(false);
+    check('a keyless platform hides the option row', optRow.hidden === true,
+      String(optRow.hidden));
+    sandbox.syncCheckOptions(true);
+    check('a browser platform shows it', optRow.hidden === false,
+      String(optRow.hidden));
+  } finally {
+    sandbox.document.getElementById = realGetRow;
   }
 
   console.log('== a dead store resolves into a blank state ==');
@@ -1002,7 +1048,64 @@ const targetFlowTest = (async function () {
 /* The registry-failure test and the target-flow test above are both
  * asynchronous; let their checks land before the tally prints, so the
  * summary matches what actually ran. */
-Promise.all([registryFetchTest, targetFlowTest]).then(function () {
+function pickerFillTest() {
+  /* Runs after the two registry/target tests, never beside them: it swaps the
+   * same globals they stub. */
+  return (async function () {
+  /* The registry chain must run to its end: it fills the Targets picker, the
+   * investigation's social-leg picker and the option row. A throw part-way
+   * through — a call to a helper that no longer exists, say — leaves all
+   * three empty, and the capability line stale. */
+  const realGet = sandbox.document.getElementById;
+  const realFetch = sandbox.fetch;
+  const nodes = {};
+  const node = (id) => {
+    if (!nodes[id]) {
+      nodes[id] = { id: id, value: '', innerHTML: '', textContent: '',
+                    hidden: false, getAttribute: () => null,
+                    setAttribute: () => {} };
+    }
+    return nodes[id];
+  };
+  sandbox.document.getElementById = node;
+  node('socialOpts').hidden = true;
+  const list = [
+    { key: 'instagram', label: 'Instagram', browser: true, login: 'instacloak',
+      capabilities: ['profile'] },
+    { key: 'x', label: 'X', browser: false, login: 'none', capabilities: ['profile'] },
+  ];
+  sandbox.fetch = () => Promise.resolve({
+    status: 200, json: () => Promise.resolve(list),
+  });
+  try {
+    await sandbox.loadSocialPlatforms();
+    check('the registry fills the Targets picker',
+      nodes.targetPlatform.innerHTML.includes('Instagram')
+      && nodes.targetPlatform.innerHTML.includes('>X<'),
+      node('targetPlatform').innerHTML);
+    check('the registry fills the social-leg picker with a none option',
+      nodes.invPlatform.innerHTML.includes('No social leg')
+      && nodes.invPlatform.innerHTML.includes('Instagram'),
+      node('invPlatform').innerHTML);
+    check('the option row is shown for the browser platform',
+      nodes.socialOpts.hidden === false, String(nodes.socialOpts.hidden));
+    await sandbox.loadSocialPlatforms();
+    check('a repaint keeps both pickers filled',
+      nodes.invPlatform.innerHTML.includes('No social leg')
+      && nodes.targetPlatform.innerHTML.includes('Instagram'),
+      nodes.targetPlatform.innerHTML);
+  } catch (err) {
+    check('the registry chain runs to its end', false, String(err));
+  } finally {
+    sandbox.document.getElementById = realGet;
+    sandbox.fetch = realFetch;
+  }
+  })();
+}
+
+Promise.all([registryFetchTest, targetFlowTest])
+  .then(function () { return pickerFillTest(); })
+  .then(function () {
   console.log(`\n${'='.repeat(40)}\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 });

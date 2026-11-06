@@ -96,9 +96,18 @@ class SocialProfileTest(unittest.TestCase):
         self.assertTrue(any(link["kind"] == "profile-email"
                             and link["confidence"] == "high"
                             for link in person["links"]))
+        # A bio mention is the account holder's own claim, so it is a lead
+        # like a shared handle — never a confirmed link.
         self.assertTrue(any(link["kind"] == "profile-bio"
-                            and link["confidence"] == "high"
+                            and link["confidence"] == "possible"
                             for link in person["links"]))
+        self.assertFalse(any(link["kind"] == "profile-bio"
+                             and link["confidence"] == "high"
+                             for link in person["links"]))
+        # Same rule for a link the profile simply lists.
+        asserted = next(item for item in person["websites"]
+                        if item["value"] == "https://example.com/about")
+        self.assertEqual(asserted["confidence"], "possible")
         instagram = next(a for a in person["accounts"]
                          if a["platform"] == "instagram.com")
         self.assertEqual(instagram["via"], ["social"])
@@ -224,6 +233,73 @@ class ListReadyTest(unittest.TestCase):
         self.assertEqual(person["counts"]["anchors"], 2)
         self.assertEqual(len(person["emails"]), 2)
         self.assertEqual(person["confidence"], "unconfirmed")
+
+
+class SocialLegTiersTest(unittest.TestCase):
+    """Signed proofs are evidence; typed links are leads. They must not share
+    a confidence, and any platform (not just Instagram) may feed the model."""
+
+    def test_proven_proof_is_high_and_named(self):
+        social = {"platform": "keybase", "handle": "analyst", "found": True,
+                  "proven_links": ["https://github.com/analyst"],
+                  "external_links": ["https://github.com/analyst"]}
+        person = identity.resolve({"username": "analyst"},
+                                  _research_result(social=social))
+        proof = [link for link in person["links"] if link["kind"] == "proven-identity"]
+        self.assertEqual(len(proof), 1)
+        self.assertIn("github.com/analyst", proof[0]["desc"])
+        self.assertEqual(proof[0]["confidence"], "high")
+        self.assertEqual(person["confidence"], "high")
+        # The same URL listed as a plain link must not be duplicated.
+        self.assertEqual([site["value"] for site in person["websites"]].count(
+            "https://github.com/analyst"), 1)
+
+    def test_typed_link_never_reaches_high(self):
+        social = {"platform": "x", "handle": "analyst", "found": True,
+                  "website": "https://self.example",
+                  "external_links": ["https://self.example/me"]}
+        person = identity.resolve({}, _research_result(social=social))
+        self.assertFalse([link for link in person["links"]
+                          if link["kind"] == "proven-identity"])
+        for value in ("https://self.example", "https://self.example/me"):
+            site = next(item for item in person["websites"] if item["value"] == value)
+            self.assertEqual(site["confidence"], "possible")
+
+    def test_two_legs_merge_into_one_person(self):
+        social = [
+            {"platform": "x", "handle": "analyst", "found": True,
+             "display_name": "Analyst"},
+            {"platform": "keybase", "handle": "analyst", "found": True,
+             "proven_links": ["https://x.com/analyst"]},
+        ]
+        person = identity.resolve({"username": "analyst"},
+                                  _research_result(social=social))
+        social = [account for account in person["accounts"]
+                  if "social" in account["via"]]
+        self.assertEqual({account["platform"] for account in social},
+                         {"x.com", "keybase.io"})
+        # The display name is the same assertion seen twice, not new evidence.
+        name = next(item for item in person["names"] if item["value"] == "Analyst")
+        self.assertEqual(name["confidence"], "medium")
+
+    def test_a_malformed_leg_cannot_crash_the_model(self):
+        """Snapshots are JSON written by other builds, so every nested shape
+        is checked rather than assumed: a string where a mapping belongs used
+        to raise AttributeError and cost the caller the whole person block."""
+        for leg in (
+            {"platform": "x", "found": True, "walls": "not-a-mapping"},
+            {"platform": "x", "found": True, "walls": ["a", "b"]},
+            {"platform": "x", "found": True, "watchers": {"followers": "why"}},
+        ):
+            person = identity.resolve({}, _research_result(social=[leg]))
+            self.assertEqual(person["schema"], identity.SCHEMA, leg)
+
+    def test_failed_leg_contributes_nothing_but_a_note(self):
+        social = [{"platform": "x", "error": "429 Too Many Requests"}]
+        person = identity.resolve({}, _research_result(social=social))
+        self.assertFalse(person["accounts"])
+        self.assertFalse(person["names"])
+        self.assertTrue(any("429" in note for note in person["notes"]))
 
 
 class RunnerIntegrationTest(unittest.TestCase):

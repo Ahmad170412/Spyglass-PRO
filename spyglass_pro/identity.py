@@ -99,6 +99,7 @@ _SOCIAL_DOMAINS = {
     "gitlab": "gitlab.com",
     "keybase": "keybase.io",
     "bluesky": "bsky.app",
+    "x": "x.com",
 }
 
 _RANK = {"unconfirmed": 0, "possible": 1, "medium": 2, "high": 3}
@@ -112,6 +113,20 @@ def _clean(value) -> str:
     if value is None:
         return ""
     return re.sub(r"\s+", " ", str(value)).strip()
+
+
+def _social_legs(raw) -> list[dict]:
+    """One social result or many, always as a list of dicts.
+
+    The pre-1.7 runner attached a single dict; the generalised path attaches
+    a list, one per platform. Stored payloads from either build must resolve,
+    so both shapes are accepted here rather than at every call site.
+    """
+    if isinstance(raw, dict):
+        return [raw] if raw else []
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    return []
 
 
 def _dict(value) -> dict:
@@ -433,8 +448,19 @@ def resolve(inputs, result=None) -> dict:
                 _add_account(accounts, item.get("domain"), item.get("url"),
                              "username", tools)
 
-    # ── social leg: profile fields are direct observations ────
-    social = _dict(result.get("social"))
+    # ── social legs: observed facts, signed proofs, and self-claims ──
+    #
+    # A profile is three kinds of evidence and they must not share one
+    # confidence:
+    #
+    # * **signed** (Keybase proofs) — evidence on its own, so ``high``;
+    # * **observed** (this account exists, with these counts) — the account
+    #   row itself is a solid observation, so ``high``;
+    # * **asserted** (bio, display name, website, bio links) — the account
+    #   holder typed it, so ``possible``. A shared handle is already "never a
+    #   proof"; a typed bio link deserves the same scepticism and is raised
+    #   only when an independent anchor corroborates it.
+    social_legs = _social_legs(result.get("social"))
     social_platform = ""
     social_handle = ""
     social_name = ""
@@ -442,58 +468,82 @@ def resolve(inputs, result=None) -> dict:
     social_emails: list[str] = []
     social_domains: set[str] = set()
     social_found = False
+    social_notes: list[str] = []
 
-    if social and not social.get("error"):
-        social_label = _platform(social.get("platform") or "social")
-        social_platform = (
+    for social in social_legs:
+        leg_label = _platform(social.get("platform") or "social")
+        if social.get("error"):
+            social_notes.append(
+                f"{leg_label}: social leg failed — {_clean(social.get('error'))}")
+            continue
+
+        leg_platform = (
             _url_host(social.get("url"))
-            or _SOCIAL_DOMAINS.get(social_label, social_label)
+            or _SOCIAL_DOMAINS.get(leg_label, leg_label)
         )
-        social_handle = _clean(social.get("handle")).lstrip("@")
-        social_found = bool(social.get("found")) or bool(social.get("url"))
-        if social_handle:
-            _add_anchor(anchors, anchor_seen, "username", social_handle,
-                        source=f"input ({social_label})")
-            handles.add(social_handle, social_label, "high")
-        if social_found:
-            _add_account(accounts, social_platform, social.get("url"), "social",
-                         [social_label])
+        leg_handle = _clean(social.get("handle")).lstrip("@")
+        leg_found = bool(social.get("found")) or bool(social.get("url"))
+        if leg_found:
+            social_found = True
+            social_platform = social_platform or leg_platform
+            social_handle = social_handle or leg_handle
+        if leg_handle:
+            _add_anchor(anchors, anchor_seen, "username", leg_handle,
+                        source=f"input ({leg_label})")
+            handles.add(leg_handle, leg_label, "high")
+        if leg_found:
+            _add_account(accounts, leg_platform, social.get("url"), "social",
+                         [leg_label])
 
-        social_name = _public(social.get("display_name"))
-        if social_name:
-            names.add(social_name, social_label, "high")
+        leg_name = _public(social.get("display_name"))
+        if leg_name:
+            social_name = social_name or leg_name
+            names.add(leg_name, leg_label, "medium")
 
-        social_location = _clean(social.get("location"))
-        if social_location:
-            locations.add(social_location, social_label, "medium")
+        leg_location = _clean(social.get("location"))
+        if leg_location:
+            social_location = social_location or leg_location
+            locations.add(leg_location, leg_label, "medium")
+
+        # Signed identities first: the only claims that stand on their own.
+        proven = [link for link in (_clean(item) for item in
+                                    _as_values(social.get("proven_links")))
+                  if link]
+        for link in proven:
+            websites.add(link, f"{leg_label} proof", "high")
+            host = _url_host(link)
+            if host:
+                domains.add(host, f"{leg_label} proof", "high")
+                social_domains.add(host)
+            _add_link(links, link_seen, "proven-identity",
+                      f"{leg_label} cryptographically proves {link}", link, "high")
 
         profile_site = _clean(social.get("website"))
         if profile_site:
-            websites.add(profile_site, social_label, "high")
+            websites.add(profile_site, leg_label, "possible")
             host = _url_host(profile_site)
             if host:
-                domains.add(host, social_label, "high")
+                domains.add(host, leg_label, "possible")
                 social_domains.add(host)
 
         contact = _clean(social.get("contact_email"))
         if "@" in contact:
-            emails.add(contact, social_label, "high")
+            # A published address that matches an input anchor is
+            # corroboration, not self-assertion.
+            emails.add(contact, leg_label, "high")
             social_emails.append(contact)
             host = contact.rsplit("@", 1)[-1].strip().lower()
             if host:
-                domains.add(host, social_label, "medium")
+                domains.add(host, leg_label, "medium")
 
-        external = social.get("external_links") or []
-        if isinstance(external, str):
-            external = [external]
-        for link in external:
+        for link in _as_values(social.get("external_links")):
             link = _clean(link)
-            if not link:
+            if not link or link in proven:
                 continue
-            websites.add(link, social_label, "high")
+            websites.add(link, leg_label, "possible")
             host = _url_host(link)
             if host:
-                domains.add(host, social_label, "high")
+                domains.add(host, leg_label, "possible")
                 social_domains.add(host)
 
         bio = _clean(social.get("bio"))
@@ -502,10 +552,10 @@ def resolve(inputs, result=None) -> dict:
             for kind, values in (("email", _as_values(inputs.get("email"))),
                                  ("handle", _as_values(inputs.get("username")))):
                 mentioned.extend((kind, item) for item in values)
-            if social_handle:
-                mentioned.append(("handle", social_handle))
+            if leg_handle:
+                mentioned.append(("handle", leg_handle))
             # One bio mention is enough: email first, then the handle. Listing
-            # every occurrence turns one proof into three rows and inflates
+            # every occurrence turns one claim into three rows and inflates
             # the link count without adding evidence.
             for kind, value in mentioned:
                 needle = value.lstrip("@")
@@ -514,8 +564,18 @@ def resolve(inputs, result=None) -> dict:
                 if re.search(rf"(?<![\w@]){re.escape(needle)}(?![\w])", bio, re.IGNORECASE):
                     _add_link(
                         links, link_seen, "profile-bio",
-                        f"Profile bio mentions {kind} {value}", value, "high")
+                        f"Profile bio mentions {kind} {value}", value, "possible")
                     break
+
+        # Walls are reported, never dropped: "we could not see this" and
+        # "there is nothing there" must stay distinguishable in the model.
+        # The shape is checked, not assumed: a stored payload written by an
+        # older build (or a broken adapter) must not crash the model.
+        walls = social.get("walls")
+        for kind, wall in (walls.items() if isinstance(walls, dict) else ()):
+            why = _clean(wall.get("why")) if isinstance(wall, dict) else ""
+            if why:
+                social_notes.append(f"{leg_label}: {kind} not retrieved — {why}")
 
     # ── website leg: WHOIS is domain context until it matches ─
     website_result = _dict(results.get("website"))
@@ -776,10 +836,16 @@ def resolve(inputs, result=None) -> dict:
     if context:
         notes.append("WHOIS values describe the domain, not necessarily the person; "
                      "only values that matched an anchor were attached to the identity.")
-    if social and social.get("error"):
-        notes.append(f"Social leg failed: {_clean(social.get('error'))}")
-    elif social and not social_found:
+    notes.extend(social_notes)
+    if social_legs and not social_found:
         notes.append("The social profile was not found, so no profile fields were attached.")
+    if social_legs and not any(_clean(inputs.get(key)) for key in
+                               ("email", "username", "phone", "website")):
+        # Nothing selected these accounts but the operator: the grouping is
+        # their assertion, and the model must not read as if it proved it.
+        notes.append("No anchor input: the accounts are grouped because they "
+                     "were provided together, not because anything independent "
+                     "ties them to one person.")
 
     counts = {
         "anchors": len(anchors),

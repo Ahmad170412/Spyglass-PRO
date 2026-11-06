@@ -65,7 +65,7 @@ a target, and how do I know the answer is real?**
 
 ## Table of Contents
 
-- [What's new in 1.6](#whats-new-in-16)
+- [What's new in 1.7](#whats-new-in-17)
 - [Quick Start](#quick-start)
 - [Features](#features)
 - [Architecture](#architecture)
@@ -86,28 +86,29 @@ a target, and how do I know the answer is real?**
 
 ---
 
-## What's new in 1.6
+## What's new in 1.7
 
-1.6 turns the social tabs into tracked dashboards and finishes the 1.5
-pivot by deleting the buried IP/web OSINT code. The full list is in the
+1.7 makes the identity layer platform-agnostic, brings X back as a keyless
+source, and lets a run start from handles alone. The full list is in the
 [changelog](CHANGELOG.md).
 
-- **Tracked targets and CHECK AGAIN.** A handle is added once on the
-  **Targets** panel; each platform tab becomes that target's dashboard,
-  with a baseline, stat deltas, per-list diffs, new posts and history.
-- **A per-check history rail.** Every check keeps its own snapshot and
-  verdict; clicking a card rewinds the main column to that check.
-- **Instagram media, per check.** Stories and post files are stored with
-  the snapshot that saw them and served only from that target's media.
-- **Diff honesty.** A failed feed fetch can no longer manufacture "new
-  posts", and a re-signed CDN avatar URL is not a profile change.
-- **The buried IP/web code is deleted, not dormant.** `spyglass_osint.ip`,
-  the heavy website phases and the Lens-Extender engine are gone from the
-  tree, with a test that fails if any of it reappears.
-- **Identity resolution and light website recon** (from 1.5) remain the
-  product surface: a person model with confidence on every link, and
-  owner/registrant, WHOIS, DNS, SPF/DMARC/DKIM/CAA, wildcard DNS and CT —
-  never a direct IP.
+- **X is a source again, with no API key.** The adapter reads X's own
+  embedded-timeline backend: one unauthenticated request returns the profile,
+  counts, join date, verification, bio links and a 40-post window — the same
+  window the browser sessions use, so CHECK AGAIN compares like with like.
+- **Identity resolution is no longer Instagram-shaped.** Any platform in the
+  registry feeds the person model through repeatable `social` legs, merged on
+  handles, names, e-mails and websites.
+- **Evidence is graded by how it was obtained.** A signed proof (Keybase) and
+  a direct observation are `high`; anything the account holder typed is
+  `possible` — a self-claim is a lead, not a merge.
+- **A run can start from two handles and no anchor at all.** One account is
+  still refused, because nothing would corroborate it; from two up the
+  accounts cross-reference, and the model notes that the grouping is the
+  operator's assertion rather than something it proved.
+- **The audit pass that followed.** Copy JSON survives the CSP (`data-copy-id`
+  delegation), the API refuses bodies over 1 MiB, and repeated token failures
+  are throttled — loopback excepted, so local work is never locked out.
 
 ---
 
@@ -135,7 +136,7 @@ Open <http://127.0.0.1:5000>.
 
 That's it — the keyless panels (**Website**, **Full Investigation**, and the
 social adapters **Bluesky**, **GitHub**, **GitLab**, **Keybase**,
-**Mastodon**) work immediately. The **email**, **username** and **phone**
+**Mastodon**, **X**) work immediately. The **email**, **username** and **phone**
 panels need optional CLI engines. The one-line installer ships with a
 **source checkout**, not the wheel, so use it from the clone above:
 
@@ -166,7 +167,7 @@ launch agent instead of a login shell.
 | **Username** | sherlock + maigret + user-scanner + blackbird, with four-way overlap categories |
 | **Phone** | phoneinfoga + ignorant, plus breach correlation |
 | **Dark web** | Ahmia onion-index search, breach data, keyed IntelX + HIBP |
-| **Social** | Instagram (stealth browser) + Bluesky, GitHub, GitLab, Keybase and Mastodon (keyless, instant), one registry-driven panel |
+| **Social** | Instagram (stealth browser) + Bluesky, GitHub, GitLab, Keybase, Mastodon and X (keyless, instant), one registry-driven panel |
 | **Targets** | Track a social handle once — its platform tab becomes its CHECK AGAIN dashboard: baseline, stat deltas, honest per-list diffs, new posts and history |
 | **OPSEC** | Local self-check: your real IP, proxy status, DNS-leak exposure, timezone/geo fingerprint risk |
 | **Metadata** | ExifTool + PDF/OOXML/image fallbacks, MD5/SHA-256, GPS, with file-type reconciliation |
@@ -231,6 +232,25 @@ output is a person model (`spyglass.person/1`) with seven layers:
   guessing.
 - A website you typed in is **context**, not an identity anchor. It never
   turns into "this is who the person is".
+- Evidence is graded by **how it was obtained**, not by how convincing it
+  reads. A **signed** proof (Keybase) and a **direct observation** (the
+  account exists, with these counts) are `high`. Anything the account holder
+  typed — display name, location, bio mention, website, link in the bio — is
+  `possible`, because a self-claim is a lead and not a merge. Only an
+  independent anchor corroborating it raises that.
+- **Any registered platform can feed the model.** A Full Investigation takes
+  `social: [{platform, handle}]` — repeatable, up to six legs — or
+  `{platform, target_id}` for a tracked target, which reads the stored
+  snapshot and makes no request. Legs merge into one person model; a leg
+  that failed, or a list it could not see, appears as a note so silence is
+  never read as "no profile".
+- **No anchor, no single account.** A run needs an email, username, phone or
+  website — or, with none of those, at least **two** social legs. One account
+  described alone is a profile lookup wearing the word investigation: nothing
+  corroborates it, and the model would be an account asserted to be somebody.
+  From two legs up the accounts can be cross-referenced, and the person model
+  says in a note that the grouping is yours rather than something it proved.
+  The case is titled by the handles it covered (`@jack (x), @jack (keybase)`).
 - Links carry `high` / `medium` / `possible`; the overall verdict carries
   `high` / `medium` / `unconfirmed`.
 - One value per field — but the model is list-ready, so a field can grow.
@@ -267,8 +287,15 @@ wants a license key:
 pip install cloakbrowser
 ```
 
-Bluesky, GitHub, GitLab, Keybase and Mastodon are keyless JSON sources: they
-need no browser, no account and no key, and work on a bare install. The two
+Bluesky, GitHub, GitLab, Keybase and Mastodon are keyless JSON sources, and
+**X** is keyless too — it reads X's own embedded-timeline backend, which
+carries the profile *and* the account's recent posts in one unauthenticated
+GET. That backend has limits worth knowing before you track a handle: it
+rate-limits after a handful of reads, and because the profile rides on the
+timeline, an account with no visible posts cannot be read through it. Both
+cases are reported as themselves, and `SPYGLASS_X_TOKEN` takes the documented
+API v2 path instead. None of these adapters need a browser, an account or a
+key, and all work on a bare install. The two
 code forges fill the same panel shape from very different APIs — with GitLab's
 unauthenticated profile being the honest *short* form (name, handle, avatar,
 state, published e-mail) — so the panel's capability header never promises
@@ -382,6 +409,7 @@ All settings are environment variables (CLI flags exist for the basics — see
 | `HIBP_API_KEY` | — | HIBP breach list (also editable in Settings) |
 | `GITHUB_TOKEN` | — | Raises the GitHub API rate limit |
 | `GITLAB_TOKEN` | — | Raises the GitLab API rate limit |
+| `SPYGLASS_X_TOKEN` | — | X API v2 user-context token (`users.read`), used when the keyless embed backend refuses |
 
 **API keys are optional.** The dashboard ships a small **vault**: `GET
 /api/settings` shows which keys are configured (values masked to the last four
@@ -402,7 +430,13 @@ SPYGLASS_PRO_TOKEN=$(openssl rand -hex 24) python3 run.py
 Independently of the token, browser requests tagged cross-site
 (`Sec-Fetch-Site: cross-site`) or carrying a foreign `Origin` are refused, and
 every response sets `Content-Security-Policy`, `X-Frame-Options`,
-`X-Content-Type-Options` and `Referrer-Policy`.
+`X-Content-Type-Options` and `Referrer-Policy`. Request bodies are capped at
+1 MiB — no route accepts a file — and a network client that fails the token
+ten times in a minute gets `429` until the window passes. Loopback is exempt
+from that budget on purpose: a local process can already read this process's
+environment and the vault, so throttling it would only inconvenience the
+operator. That also means the token is never a secret from code running as
+your user.
 
 ---
 
@@ -424,6 +458,12 @@ curl -X POST http://127.0.0.1:5000/api/investigate/run \
      -H "Authorization: Bearer $TOKEN" \
      -H "Content-Type: application/json" \
      -d '{"website":"example.com","email":"user@example.com","phone":"+14155552671"}'
+
+# Same, with one social leg (any registered platform; or {"platform","target_id"})
+curl -X POST http://127.0.0.1:5000/api/investigate/run \
+     -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"email":"user@example.com","social":[{"platform":"keybase","handle":"user"}]}'
 
 # Stored-run queries
 curl "http://127.0.0.1:5000/api/cases/diff?target=example.com&qtype=website" \
@@ -508,7 +548,7 @@ of the run.
 .venv/bin/python tests/run_tests.py
 ```
 
-**719 offline checks** — the vendored engines' own suites plus the merge layer
+tests/                     804 offline checks (run_tests.py)
 (API surface, auth gate, request-origin gate, proxy validation and masking,
 job pool, target validation, the exposure boundary, identity resolution, the
 vault, entity encryption, case queries, cross-platform filename and decoding
@@ -543,7 +583,7 @@ bug:
 ```
 run.py                     dev entry point
 scripts/install_tools.py   idempotent CLI-engine installer
-tests/                     719 offline checks (run_tests.py)
+tests/                     804 offline checks (run_tests.py)
 assets/logo.svg            README logo
 docs/screenshots/          dashboard screenshots (README)
 spyglass_pro/
@@ -603,4 +643,6 @@ You are responsible for compliance with applicable laws.
 MIT — see [LICENSE](LICENSE). One copyright holder covers this repository in
 full, including the engines under `spyglass_pro/modules/`; [NOTICE](NOTICE)
 records where those came from and why they are kept behind a directory
+boundary.
+directory
 boundary.

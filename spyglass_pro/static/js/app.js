@@ -46,6 +46,25 @@ function safeHref(url) {
 
 document.addEventListener('DOMContentLoaded', function () {
 
+  /* Copy JSON is delegated: result cards are inserted as HTML and repainted,
+     so a listener per button would be lost on every render — and an inline
+     onclick cannot work at all, because the response's Content-Security-Policy
+     is script-src 'self' with no 'unsafe-inline'. */
+  document.addEventListener('click', function (event) {
+    var target = event.target;
+    var btn = target && target.closest ? target.closest('[data-copy-id]') : null;
+    if (btn) { copyResult(btn.getAttribute('data-copy-id'), btn); return; }
+    if (target && target.closest && target.closest('#invLegAdd')) {
+      addInvestigateLeg();
+      return;
+    }
+    var drop = target && target.closest ? target.closest('[data-leg-remove]') : null;
+    if (drop) {
+      var block = drop.closest('.leg-block');
+      if (block) block.remove();
+    }
+  });
+
   /* ── Navigation ── */
   var navItems = document.querySelectorAll('.nav-item');
   var panels = document.querySelectorAll('.panel');
@@ -146,6 +165,11 @@ document.addEventListener('DOMContentLoaded', function () {
         form.querySelectorAll('[data-key]').forEach(function (el) {
           payload[el.getAttribute('data-key')] = el.value.trim();
         });
+        /* Legs are pairs, not fields: platform + handle, and only when a
+           handle was actually named. An empty handle must not become a leg —
+           the server would have to invent a target to run it. */
+        var legs = socialLegsPayload();
+        if (legs.length) payload.social = legs;
         /* The option checkboxes (json/csv/report/store) are flags, not
            target fields — they have to ride along or they do nothing. */
         Object.keys(flags).forEach(function (k) { payload[k] = flags[k]; });
@@ -168,9 +192,9 @@ document.addEventListener('DOMContentLoaded', function () {
         return;
       }
 
-      /* Social checks no longer ride this dispatcher: form-social has no
-         data-api because a check only exists against a tracked target —
-         the TARGETS/CHECK AGAIN flow (checkTarget below) owns it. */
+      /* Social checks never reach this dispatcher: a check only exists
+         against a tracked target, and the TARGETS/CHECK AGAIN flow
+         (checkTarget below) owns it. */
       setLoading(btn, false);
       clearScan(resultsId);
       showToast('Unknown API: ' + api, 'error');
@@ -819,11 +843,10 @@ function displayResults(containerId, data, append, qtype, target) {
       tabs += resultTab('Run log', runLogHtml(data.progress), data.progress.length);
     }
     var raw = typeof data === 'object' ? JSON.stringify(data, null, 2) : String(data);
-    tabs += resultTab('Raw JSON', '<pre>' + escapeHtml(raw) + '</pre>');
+    tabs += resultTab('Raw JSON', '<pre data-raw-json>' + escapeHtml(raw) + '</pre>');
     html += '<div class="result-tabs">' + tabs + '</div>';
     html += '<div class="export-btns">';
-    html += '<button class="btn btn-sm btn-outline" data-copy="' +
-            escapeHtml(containerId) + '">Copy JSON</button>';
+    html += '<button type="button" class="btn btn-sm btn-outline" data-copy-id="' +            escapeHtml(containerId) + '">Copy JSON</button>';
     html += '</div></div>';
   }
 
@@ -1038,20 +1061,23 @@ function renderSocialDetails(d) {
 /* ── Platform shortcut tabs: three entries, one shared panel ──
  *
  * The sidebar tab IS the picker — there is no platform dropdown in the
- * form (it used to duplicate the tabs and disagree with them). The active
- * tab writes its key into the hidden #socialPlatform field, updates the
- * name line + placeholder + capability hint, and the submit handler reads
- * that field back. Unknown keys are remembered until the registry answers
- * so an early click never silently runs the wrong platform. */
+ * panel (it used to duplicate the tabs and disagree with them). The active
+ * tab writes its key into the hidden #socialPlatform field and updates the
+ * name line; that field is what every later read of "the selected platform"
+ * uses. Unknown keys are remembered until the registry answers so an early
+ * click never silently runs the wrong platform. */
 var pendingSocialPlatform = null;
 var SOCIAL_LABELS = {};
 var SOCIAL_META = {};
+/* Last registry answer, so a social leg added after the fetch resolves can be
+   filled without asking the server again. */
+var SOCIAL_PLATFORMS = [];
 /* Pre-registry display labels, for the moment between a click and the
    registry fetch resolving. Derived labels (capitalize(key)) read wrong
    for GitHub; this map only ever paints a name, never gates behaviour. */
 var SOCIAL_FALLBACK_LABELS = {
   instagram: 'Instagram', mastodon: 'Mastodon', bluesky: 'Bluesky',
-  github: 'GitHub', gitlab: 'GitLab', keybase: 'Keybase'
+  github: 'GitHub', gitlab: 'GitLab', keybase: 'Keybase', x: 'X'
 };
 
 function socialLabel(key) {
@@ -1069,33 +1095,87 @@ function selectSocialPlatform(key) {
   pendingSocialPlatform = null;
   var name = document.getElementById('socialPlatformName');
   if (name) name.textContent = socialLabel(key);
-  setSocialPlaceholder(key);
   updateSocialCaps(null);
   /* The tab *is* the dashboard: switching platforms re-resolves that
      platform's tracked target and repaints stats/diff/history. */
   loadSocialDashboard(key);
 }
 
-function setSocialPlaceholder(key) {
-  var input = document.getElementById('socialHandle');
-  if (!input) return;
-  var hints = {
-    instagram: 'instagram username',
-    mastodon: 'user or user@instance',
-    bluesky: 'user.bsky.social',
-    github: 'github username or org',
-    gitlab: 'gitlab username or org',
-    keybase: 'keybase username'
-  };
-  input.placeholder = hints[key] || 'handle';
+/* ── Platform list (registry-driven) ── */
+
+/* One registry-driven picker for every platform list in the app. `noneLabel`
+   adds an empty first option for an optional leg, and a selection the
+   operator already made survives the repaint. */
+/* A select, by id (the template's own) or by element (a leg added later). */
+function fillPlatformSelect(target, noneLabel, list) {
+  var el = (target && typeof target !== 'string') ? target
+                                                 : document.getElementById(target);
+  if (!el) return;
+  var keep = el.value;
+  var html = list.map(function (p) {
+    return '<option value="' + escapeHtml(p.key) + '">' +
+      escapeHtml(p.label || p.key) + '</option>';
+  }).join('');
+  if (noneLabel) {
+    html = '<option value="">' + escapeHtml(noneLabel) + '</option>' + html;
+  }
+  el.innerHTML = html;
+  if (keep) el.value = keep;
 }
 
-/* ── Platform list (registry-driven) ── */
+/* The investigation's social legs, read from the rows on the form. A row
+   with no handle (or no platform) is not a leg: the server would have to
+   invent a target to run it. `rows` is injectable for the suite. */
+function socialLegsPayload(rows) {
+  var blocks = rows;
+  if (!blocks && typeof document.querySelectorAll === 'function') {
+    blocks = document.querySelectorAll('#invLegs .leg-block');
+  }
+  var legs = [];
+  Array.prototype.forEach.call(blocks || [], function (block) {
+    if (!block || typeof block.querySelector !== 'function') return;
+    var sel = block.querySelector('[data-leg="platform"]');
+    var input = block.querySelector('[data-leg="handle"]');
+    var platform = sel && sel.value ? String(sel.value).trim().toLowerCase() : '';
+    var handle = input && input.value ? String(input.value).trim().replace(/^@+/, '') : '';
+    if (platform && handle) legs.push({ platform: platform, handle: handle });
+  });
+  return legs;
+}
+
+/* One more leg row. The server caps a run at six; the button says so instead
+   of appending a seventh row that would be silently dropped. */
+function addInvestigateLeg() {
+  var host = document.getElementById('invLegs');
+  if (!host) return;
+  var blocks = host.querySelectorAll('.leg-block');
+  if (blocks.length >= 6) {
+    showToast('Six social legs is the limit for one investigation', 'error');
+    return;
+  }
+  var block = document.createElement('div');
+  block.className = 'leg-block';
+  block.innerHTML =
+    '<div class="form-row"><label>Social Platform</label>' +
+    '<select data-leg="platform" aria-label="Social platform"></select></div>' +
+    '<div class="form-row"><label>Social Handle</label>' +
+    '<input type="text" data-leg="handle" aria-label="Social handle" ' +
+    'placeholder="second account" /></div>' +
+    '<div class="form-row"><label>&nbsp;</label><div class="checkbox-row">' +
+    '<button type="button" class="btn btn-sm btn-outline" data-leg-remove>' +
+    'Remove this leg</button></div></div>';
+  host.appendChild(block);
+  fillPlatformSelect(block.querySelector('[data-leg="platform"]'),
+                     'No social leg', SOCIAL_PLATFORMS);
+}
+
 function loadSocialPlatforms() {
   var sel = document.getElementById('socialPlatform');
   var caps = document.getElementById('socialCaps');
   if (!sel) return;
-  apiFetch('/api/social/platforms')
+  /* Returns the chain so a caller (and the suite) can wait for the pickers
+     to be filled instead of guessing at a tick. */
+  return apiFetch('/api/social/platforms')
     .then(function (r) { return r.json(); })
     .then(function (list) {
       if (!Array.isArray(list) || !list.length) {
@@ -1120,19 +1200,19 @@ function loadSocialPlatforms() {
       sel.value = want;
       var name = document.getElementById('socialPlatformName');
       if (name) name.textContent = socialLabel(want);
-      setSocialPlaceholder(want);
       showCaps(list, want);
-      /* The Targets add-form rides the same registry: one source of
-         platform truth for every picker in the app. */
-      var targetSel = document.getElementById('targetPlatform');
-      if (targetSel) {
-        var keep = targetSel.value;
-        targetSel.innerHTML = list.map(function (p) {
-          return '<option value="' + escapeHtml(p.key) + '">' +
-            escapeHtml(p.label || p.key) + '</option>';
-        }).join('');
-        if (keep) targetSel.value = keep;
-      }
+      /* Every platform picker rides the same registry: one source of
+         platform truth for the Targets add-form and the investigation's
+         optional social leg. The leg's picker keeps a "none" option so the
+         investigation stays runnable without one. */
+      SOCIAL_PLATFORMS = list;
+      fillPlatformSelect('targetPlatform', '', list);
+      fillPlatformSelect('invPlatform', 'No social leg', list);
+      /* Legs added after the first ride the same registry. */
+      var extra = document.querySelectorAll('#invLegs [data-leg="platform"]');
+      Array.prototype.forEach.call(extra || [], function (el) {
+        if (el && el.id !== 'invPlatform') fillPlatformSelect(el, 'No social leg', list);
+      });
     })
     .catch(function () {
       /* A failed registry fetch must not blank the operator's explicit
@@ -1162,20 +1242,13 @@ function updateSocialCaps(platforms) {
 
 function showCaps(platforms, key) {
   var caps = document.getElementById('socialCaps');
-  if (!caps) return;      var match = (platforms || []).filter(function (p) { return p.key === key; })[0];
-      var keyless = !!match && match.browser === false;
-      var form = document.getElementById('form-social');
-      var browserOpts = form ? form.querySelectorAll('[data-browser-only]') : [];
-      /* Headless / Deep / Download Media drive the stealth browser, which
-         keyless adapters never launch — offering them there implies stories
-         and media downloads that do not exist on those tabs. An unknown
-         platform hides them too: we cannot claim what it needs, and a
-         generic form is safer than one tuned for a different platform.
-         The burner itself lives in Settings now (it is account config, not
-         target config), so there is no row here to toggle. */
-  for (var i = 0; i < browserOpts.length; i++) {
-    browserOpts[i].style.display = (match && !keyless) ? '' : 'none';
-  }
+  if (!caps) return;
+  var match = (platforms || []).filter(function (p) { return p.key === key; })[0];
+  /* The registry, not a hardcoded platform list, decides whether there is a
+     browser session to configure. An unknown platform hides the row: offering
+     collection options for a platform this server does not have would be a
+     control that cannot do anything. */
+  syncCheckOptions(!!(match && match.browser));
   if (!match) {
     /* A tab this server's registry does not know: say so. An older
        process since an upgrade or a disabled adapter must be readable
@@ -1954,16 +2027,24 @@ function renderValue(value, key) {
   return renderSection(key, '<p class="res-line">' + escapeHtml(String(value)) + '</p>');
 }
 
-function copyResult(containerId) {
+function copyResult(containerId, btn) {
   var container = document.getElementById(containerId);
   if (!container) return;
-  var pres = container.querySelectorAll('pre');
-  var pre = pres[pres.length - 1];
-  if (pre) {
-    navigator.clipboard.writeText(pre.textContent).then(function () {
-      showToast('Copied to clipboard', 'success');
-    });
+  /* Copy *this card's* raw JSON. The old "last <pre> in the container" picked
+     whatever was appended last — often another card's run log. */
+  var card = (btn && btn.closest) ? btn.closest('.result-card') : null;
+  var pre = (card || container).querySelector('pre[data-raw-json]');
+  if (!pre) return;
+  if (!navigator.clipboard || !navigator.clipboard.writeText) {
+    showToast('Clipboard unavailable — select the text in Raw JSON instead.', 'error');
+    return;
   }
+  navigator.clipboard.writeText(pre.textContent).then(function () {
+    showToast('Copied to clipboard', 'success');
+  }).catch(function () {
+    /* A denied clipboard permission must say so, not look like a dead button. */
+    showToast('Could not copy — select the text in Raw JSON instead.', 'error');
+  });
 }
 
 function updateOverview(status) {
@@ -3311,20 +3392,80 @@ function closeMediaLightbox() {
 
 /* ── Running a check ── */
 
+/* ── Per-check collection options ──
+ *
+ * Exactly the three keys `social/harness.py`'s `_cfg_for` reads: headless,
+ * deep, media. They are only meaningful with a browser session, so the row is
+ * shown for a `browser: true` platform and the flags are only sent for one —
+ * a keyless adapter has no window to hide and no media to download, and a
+ * payload claiming "deep" would describe a collection that never ran.
+ *
+ * The choice is sticky (localStorage) because it describes how the operator
+ * wants this target watched, not how this one click should behave: the media
+ * panel tells them to "enable Download Media before checking", which is only
+ * useful advice if it survives a reload. */
+var CHECK_OPTS_KEY = 'spyglass.checkOpts';
+
+function checkOptionInputs() {
+  return {
+    headless: document.getElementById('socialOptHeadless'),
+    deep: document.getElementById('socialOptDeep'),
+    media: document.getElementById('socialOptMedia')
+  };
+}
+
+function loadCheckOptions() {
+  /* All three off, which is exactly what a check sent before these controls
+     came back: InstaCloak's own default is headed, `deep` defaults off, and
+     `download_media` is true in its config but the harness deliberately
+     defaults it off for dashboard checks — keeping files is an explicit yes.
+     The defaults must not change what a check does on its own. */
+  var opts = { headless: false, deep: false, media: false };
+  var raw = null;
+  try { raw = window.localStorage.getItem(CHECK_OPTS_KEY); } catch (e) { raw = null; }
+  if (!raw) return opts;
+  try {
+    var saved = JSON.parse(raw);
+    ['headless', 'deep', 'media'].forEach(function (key) {
+      if (saved && typeof saved[key] === 'boolean') opts[key] = saved[key];
+    });
+  } catch (e) {
+    /* A corrupt blob falls back to the defaults above — the panel stays
+       usable rather than failing closed on a stale value we cannot read. */
+  }
+  return opts;
+}
+
+function saveCheckOptions() {
+  var inputs = checkOptionInputs();
+  var opts = {};
+  ['headless', 'deep', 'media'].forEach(function (key) {
+    opts[key] = !!(inputs[key] && inputs[key].checked);
+  });
+  try { window.localStorage.setItem(CHECK_OPTS_KEY, JSON.stringify(opts)); } catch (e) { return; }
+}
+
+/* Show the row only for a platform that can act on it, and seed the boxes
+   from storage the first time it becomes visible. */
+function syncCheckOptions(browser) {
+  var row = document.getElementById('socialOpts');
+  if (!row) return;
+  row.hidden = !browser;
+  if (!browser) return;
+  var inputs = checkOptionInputs();
+  var saved = loadCheckOptions();
+  ['headless', 'deep', 'media'].forEach(function (key) {
+    var el = inputs[key];
+    if (!el || el.getAttribute('data-init')) return;
+    el.checked = !!saved[key];
+    el.setAttribute('data-init', '1');
+    el.onchange = saveCheckOptions;
+  });
+}
+
+/* A check carries the burner and the three options above, nothing else. */
 function buildCheckPayload(platform) {
   var payload = {};
-  var form = document.getElementById('form-social');
-  if (form && form.querySelectorAll) {
-    var flags = form.querySelectorAll('[data-flag]');
-    for (var i = 0; i < flags.length; i++) {
-      var el = flags[i];
-      if (el.type === 'checkbox') {
-        if (el.checked) payload[el.getAttribute('data-flag')] = '1';
-      } else if (el.value) {
-        payload[el.getAttribute('data-flag')] = el.value;
-      }
-    }
-  }
   var burner = loadBurnerConfig();
   var meta = (typeof SOCIAL_META !== 'undefined') && SOCIAL_META ? SOCIAL_META[platform] : null;
   if (burner && burner.enabled && burner.username &&
@@ -3332,6 +3473,17 @@ function buildCheckPayload(platform) {
     payload.burner_enabled = '1';
     payload.burner_username = String(burner.username);
     payload.burner_password = String(burner.password || '');
+  }
+  if (meta && meta.browser) {
+    var inputs = checkOptionInputs();
+    ['headless', 'deep', 'media'].forEach(function (key) {
+      var el = inputs[key];
+      if (!el) return;
+      /* '1' / '' is how every other flag in this app travels, and the
+         server's boolish reader treats '' as false. Sending JSON `false`
+         would also work — one convention is one place to be wrong. */
+      payload[key] = el.checked ? '1' : '';
+    });
   }
   return payload;
 }
@@ -3348,8 +3500,6 @@ function buildCheckPayload(platform) {
 function setScanMode(scanning) {
   var dash = document.getElementById('socialDash');
   if (dash) dash.hidden = !!scanning;
-  var opts = document.getElementById('form-social');
-  if (opts) opts.hidden = !!scanning;
 }
 
 function refreshScanMode() {
@@ -3425,15 +3575,6 @@ function checkTarget(target) {
   var checkBtn = document.getElementById('socialCheckBtn');
   if (checkBtn) {
     checkBtn.addEventListener('click', function () { checkTarget(dashboardTarget); });
-  }
-  /* The form carries only per-check options; Enter must not invent a run
-     against an unselected target. */
-  var form = document.getElementById('form-social');
-  if (form) {
-    form.addEventListener('submit', function (e) {
-      e.preventDefault();
-      checkTarget(dashboardTarget);
-    });
   }
   var dash = document.getElementById('socialDash');
   if (dash) {

@@ -1,8 +1,9 @@
 """Background run engine — wires the dashboard to the recon engines.
 
-Spyglass-Pro ships Spyglass-OSINT, InstaCloak and Lens-Extender as
-plain packages under ``modules/``, and its own social harness in
-``social/``. This module puts the vendored directory on ``sys.path`` and
+Spyglass-Pro ships Spyglass-OSINT and InstaCloak as plain packages
+under ``modules/``, alongside the SQLite store that survives of
+Lens-Extender, and its own social harness in ``social/``. This module
+puts the vendored directory on ``sys.path`` and
 exposes one runner per engine plus a small job pool:
 
 * each API endpoint submits its runner with :func:`run_job` and blocks
@@ -769,9 +770,142 @@ def _spyglass_summary(qtype, target, result):
 
 _INVESTIGATE_CORE_KEYS = ("email", "username", "phone", "website")
 
+# One investigation, a handful of legs: enough to merge a person across the
+# platforms they actually use, small enough that a pasted payload cannot turn
+# into an hour of scraping.
+_MAX_SOCIAL_LEGS = 6
+# A run with no email/username/phone/website is allowed, but not on one leg:
+# a single account described alone is a profile lookup wearing the word
+# investigation. From two legs up the accounts can be cross-referenced.
+_MIN_SOCIAL_ONLY_LEGS = 2
+
+
+def _social_legs_payload(payload) -> tuple[list[dict], list[str]]:
+    """The payload's social legs, validated, plus one note per rejection.
+
+    A leg is ``{platform, handle}`` or ``{platform, target_id}``. Platform
+    names are resolved through the registry and handles checked against the
+    tracker's own rule, so nothing unvetted reaches an adapter.
+    """
+    from spyglass_pro.social import registry
+
+    raw = payload.get("social")
+    if isinstance(raw, dict):
+        raw = [raw]
+    specs: list[dict] = []
+    rejected: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    # The list is caller-supplied, so it is bounded before it is walked: a
+    # 100k-entry body would otherwise be parsed and validated in full to
+    # produce the same six legs.
+    for item in (raw if isinstance(raw, list) else [])[:_MAX_SOCIAL_LEGS * 8]:
+        if not isinstance(item, dict):
+            continue
+        platform = str(item.get("platform") or "").strip().lower()
+        handle = str(item.get("handle") or "").strip().lstrip("@")
+        target_id = str(item.get("target_id") or "").strip()
+        if not platform:
+            continue
+        if registry.get(platform) is None:
+            rejected.append(f"social: unknown platform {platform!r} — leg skipped")
+            continue
+        if target_id:
+            key = (platform, f"id:{target_id}")
+            if key not in seen:
+                seen.add(key)
+                specs.append({"platform": platform, "target_id": target_id})
+            continue
+        if not handle or len(handle) > 255 or any(c.isspace() for c in handle):
+            rejected.append(f"social: {platform} handle {handle!r} is not valid — leg skipped")
+            continue
+        key = (platform, handle.lower())
+        if key not in seen:
+            seen.add(key)
+            specs.append({"platform": platform, "handle": handle})
+        if len(specs) >= _MAX_SOCIAL_LEGS:
+            rejected.append(
+                f"social: at most {_MAX_SOCIAL_LEGS} legs run per investigation "
+                "— the rest were skipped")
+            break
+    return specs[:_MAX_SOCIAL_LEGS], rejected
+
+
+def _social_target_label(legs) -> str:
+    """The case title for a run that had no anchor: the handles it covered.
+
+    A leg that failed contributes its platform and nothing else — naming a
+    handle it never read would put words in the snapshot's mouth.
+    """
+    parts: list[str] = []
+    for leg in legs or ():
+        if not isinstance(leg, dict):
+            continue
+        handle = str(leg.get("handle") or "").strip().lstrip("@")
+        platform = str(leg.get("platform") or "").strip()
+        if handle and platform:
+            parts.append(f"@{handle} ({platform})")
+        elif handle:
+            parts.append(f"@{handle}")
+        elif platform:
+            parts.append(f"{platform} (not read)")
+    return ", ".join(parts)
+
+
+def _run_social_legs(payload, progress, specs=None, rejected=None) -> list[dict]:
+    """Run each validated social leg, one result per leg.
+
+    A failed leg keeps its place in the list with an ``error`` rather than
+    vanishing: the person model reports the wall instead of reading silence
+    as "no profile". ``specs``/``rejected`` let the caller parse the payload
+    once, so the anchor gate and the run agree on what was asked for.
+    """
+    from spyglass_pro.social import tracking
+
+    if specs is None:
+        specs, rejected = _social_legs_payload(payload)
+    for note in rejected or ():
+        progress.add(note)
+    legs: list[dict] = []
+    for spec in specs:
+        platform = spec["platform"]
+        if spec.get("target_id"):
+            try:
+                target_id = int(spec["target_id"])
+            except (TypeError, ValueError):
+                legs.append({"platform": platform,
+                             "error": f"target_id {spec['target_id']!r} is not a number"})
+                continue
+            try:
+                target = tracking.get_target(target_id)
+                stored = tracking.latest_snapshot(target_id) if target else None
+            except Exception as exc:
+                legs.append({"platform": platform, "error": _safe_error(exc)})
+                continue
+            if not target:
+                legs.append({"platform": platform,
+                             "error": f"tracked target {target_id} not found"})
+                continue
+            if not stored:
+                legs.append({"platform": target.get("platform") or platform,
+                             "handle": target.get("handle") or "",
+                             "found": False,
+                             "notes": ["no stored snapshot yet — run the social "
+                                       "check for this target first"]})
+                continue
+            leg = dict(stored)
+            leg["platform"] = leg.get("platform") or target.get("platform") or platform
+            leg["handle"] = leg.get("handle") or target.get("handle") or ""
+            leg["source"] = "snapshot"
+            legs.append(leg)
+            progress.add(f"{platform}: using the stored snapshot for "
+                         f"{leg['handle']} (no live request)")
+            continue
+        legs.append(run_social(platform, spec["handle"], {}, progress=progress))
+    return legs
+
 
 def run_investigate(payload):
-    """Correlated multi-input investigation, with an optional Instagram leg."""
+    """Correlated multi-input investigation, with optional social legs."""
     payload = payload or {}
     progress = Progress()
 
@@ -784,8 +918,17 @@ def run_investigate(payload):
     inputs = {key: (payload.get(key) or "").strip()
               for key in _INVESTIGATE_CORE_KEYS}
     inputs = {key: value for key, value in inputs.items() if value}
-    if not inputs:
-        return {"error": "provide at least one email, username, phone or website"}
+    # An anchor is anything the run can be *about* independently of the
+    # social legs. Without one the person block would be a single account
+    # asserted to be somebody, so legs alone are allowed from two up: two
+    # accounts can at least be cross-referenced against each other.
+    specs, rejected = _social_legs_payload(payload)
+    if not inputs and len(specs) < _MIN_SOCIAL_ONLY_LEGS:
+        detail = (" " + " ".join(rejected)) if rejected else ""
+        return {"error": (
+            "provide at least one email, username, phone or website — or "
+            f"{_MIN_SOCIAL_ONLY_LEGS} social legs, because one account on "
+            "its own has nothing to corroborate it" + detail)}
     # Same normalisation as the single website module, so `example.com` and
     # `https://example.com/page` are one case and one identity context.
     if "website" in inputs:
@@ -798,18 +941,26 @@ def run_investigate(payload):
         if invalid:
             return {"error": invalid}
 
-    progress.add("running parallel recon (email / username / phone / website)")
+    if inputs:
+        progress.add("running parallel recon (email / username / phone / website)")
+    else:
+        progress.add(f"no anchor input — cross-referencing {len(specs)} social "
+                     "legs against each other")
     try:
         result = investigation.investigate(inputs)
     except Exception as exc:
         return {"error": f"investigation failed: {_safe_error(exc)}"}
 
-    # Optional cross-tool leg: a social profile through the shared
-    # harness. The removed IP/Lens engines never reach this path — `ip`
-    # is not an investigation input.
-    insta_target = (payload.get("insta") or "").strip()
-    if insta_target:
-        result["social"] = run_social("instagram", insta_target, {}, progress=progress)
+    # Optional cross-tool legs: any registered social platform, through the
+    # shared harness. A `target_id` leg reads the stored snapshot instead of
+    # making a request — the caller asked about a target it already tracks.
+    # The removed IP/Lens engines never reach this path: `ip` is not an
+    # investigation input.
+    legs = _run_social_legs(payload, progress, specs=specs, rejected=rejected)
+    if legs:
+        result["social"] = legs
+    # A run with no anchor still needs a name: the handles it was about.
+    target = ", ".join(inputs.values()) or _social_target_label(legs)
 
     # Person resolution is derived, not collected: the raw legs and the
     # correlation list stay the source of truth, and a bug here must not
@@ -821,7 +972,7 @@ def run_investigate(payload):
         result["person_error"] = _safe_error(exc)
 
     result["progress"] = progress.lines
-    result["summary"] = _investigate_summary(inputs, result)
+    result["summary"] = _investigate_summary(inputs, result, target)
 
     # The investigation panel's option checkboxes (json/csv/report/store)
     # arrive in the same payload as the target fields, so artifacts are
@@ -830,7 +981,6 @@ def run_investigate(payload):
         try:
             from spyglass_osint import export, store
             from spyglass_osint import report as report_mod
-            target = ", ".join(inputs.values())
             if payload.get("json"):
                 _add_artifact(result, export.json_output(result, target, "investigation"), "json")
             if payload.get("csv"):
@@ -845,7 +995,7 @@ def run_investigate(payload):
         except Exception as exc:
             result["artifact_error"] = _safe_error(exc)
 
-    _attach_facts(result, "investigation", ", ".join(inputs.values()))
+    _attach_facts(result, "investigation", target)
     return result
 
 
@@ -854,7 +1004,7 @@ def _count_phrase(value, singular, plural=None):
     return f"{value} {singular if value == 1 else (plural or singular + 's')}"
 
 
-def _investigate_summary(inputs, result):
+def _investigate_summary(inputs, result, target=""):
     parts = []
     person = result.get("person")
     counts = person.get("counts") if isinstance(person, dict) else None
@@ -882,7 +1032,8 @@ def _investigate_summary(inputs, result):
         if matches:
             parts.append(_count_phrase(matches, "correlation"))
     detail = ", ".join(parts)
-    base = "Investigation complete for " + ", ".join(inputs.values())
+    named = target or ", ".join(inputs.values())
+    base = ("Investigation complete for " + named) if named else "Investigation complete"
     return f"{base} — {detail}" if detail else base
 
 

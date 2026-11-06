@@ -55,6 +55,10 @@ def new_result(platform: str, handle: str) -> dict:
         "walls": {},
         "posts": [],
         "media_files": [],
+        # Links the platform has *signed* for (Keybase's proofs). Kept apart
+        # from ``external_links`` because the person model must never rank a
+        # typed bio link above a cryptographic proof.
+        "proven_links": [],
         # Story-tray capture for one check: None = not attempted/unavailable,
         # a dict = {"count", "items"}. Snapshots written before story capture
         # existed have no key at all, which is how the dashboard tells "not

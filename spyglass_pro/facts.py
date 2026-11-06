@@ -1,6 +1,6 @@
 """Normalized fact layer — one response contract for every engine.
 
-The three engines answer in payload shapes of their own, and every
+The engines answer in payload shapes of their own, and every
 consumer on top (the dashboard renderers, exports, and the graph /
 timeline / search views to come) should not have to learn each shape.
 This module derives a stable ``normalized`` block from a finished run::

@@ -5,6 +5,202 @@ the check counts quoted below are what the suite prints on a clean run.
 Versions are read from `spyglass_pro/version.py` / `pyproject.toml`; those two
 may not disagree (a pinning test fails if they do).
 
+## 1.7.0 — 2026-11-06
+
+**X returns as a keyless source — through the endpoint that actually works.**
+
+- **New adapter: `social/platforms/x.py`, `browser=False`.** X publishes no
+  anonymous profile API, but its own embedded-timeline backend
+  (`syndication.twitter.com/srv/timeline-profile/screen-name/<handle>`) does:
+  one unauthenticated GET returns the author's legacy user object *and* the
+  recent timeline. The adapter reads profile, counts, avatar, join date,
+  verification, location and bio links, plus a 40-post window — the same
+  window the browser sessions use, so CHECK AGAIN compares like with like.
+- **Not the Instagram method, deliberately.** X's surface is structured data,
+  not a rendered page; a stealth browser would add a 200 MB dependency and a
+  DOM to parse for no gain. It also keeps X off `SOCIAL_POOL`'s single browser
+  worker, so an X check cannot queue behind — or block — an Instagram one.
+- **The dead path is not carried over.** The pre-1.6 adapter drove a guest
+  token plus `UserByScreenName`; that GraphQL query id now answers
+  `404 Query not found`. Rather than ship a rotating query id that fails
+  silently, the guest/GraphQL path, `SPYGLASS_X_BEARER` and
+  `SPYGLASS_X_QUERY_ID` are gone.
+- **Both refusal modes are named as themselves.** The backend rate-limits
+  (429) after a handful of reads and carries the profile *on* its timeline,
+  so an account with no visible posts cannot be read through it. Each case
+  reports its own reason — never "no such account" — and names
+  `SPYGLASS_X_TOKEN` (the documented API v2 fallback, profile fields only) as
+  the way around it. When that path answers, posts are walled with that
+  reason, so an empty timeline never reads as "this account posts nothing".
+- **The follower/following lists stay walls.** No keyless endpoint serves
+  them, so they are recorded with a reason, exactly as every other adapter
+  records a list it cannot see.
+
+**Identity resolution: every platform, and three honest tiers.**
+
+- **The social leg is no longer Instagram-shaped.** `identity.py` read one
+  key that `runner.py` filled with a hardcoded `run_social("instagram", …)`,
+  so no other adapter — including Keybase's signed proofs — could ever reach
+  the person model. `POST /api/investigate/run` now takes
+  `social: [{platform, handle}]` (any registered platform, deduplicated,
+  capped at six legs) or `{platform, target_id}`, which reads the stored
+  snapshot for a tracked target and makes **no request** — the caller asked
+  about a target it already holds. Unknown platforms and malformed handles
+  are rejected before dispatch and reported in `progress`.
+- **Three tiers, because a profile is three kinds of evidence.** A **signed**
+  proof (Keybase) and a **direct observation** (the account exists, with
+  these counts) are `high`. A **self-assertion** — display name, location,
+  bio mention, profile website, link in the bio — is `possible`, the same
+  tier as a shared handle: the account holder typed it, and typing it is not
+  proof. `profile-bio` links used to be `high`, which ranked a claim above a
+  shared handle; they never outrank one now. A published address that
+  matches an input anchor stays `high`, and so does a link whose host
+  matches a known anchor domain — corroboration raises an assertion, the
+  confidence of the person who wrote it does not.
+- **`proven_links` is a field, not a guess.** `social/schema.py` carries it
+  beside `external_links`, and only Keybase populates it (proofs with a
+  verified state). The model no longer has to infer proof-ness from a URL,
+  and a proven URL that is also listed as a plain link is counted once.
+- **Legs merge, walls stay walls.** Every leg's accounts, names, locations,
+  links and domains fold into one person model; a leg that failed keeps its
+  place in `result["social"]` with its `error`, and its reason appears in
+  `person.notes` — "we could not see this" is never rendered as "there is
+  nothing there".
+- **The form is a platform picker, not an Instagram field.** The
+  investigation panel's `invInsta` input became a registry-driven platform
+  select (`No social leg` by default) plus a handle; the payload carries
+  `social: [{platform, handle}]` only when a handle was actually typed.
+- **Stored Cases can filter X runs.** The query-type filter in the Cases panel
+  was a hand-written `social_*` list that had never been taught the new
+  platform, so an X run was stored as `social_x` and then unselectable. The
+  option is there now; the rest of that list is still hand-written, and the
+  registry is the thing that should feed it next.
+
+**An investigation with no anchor: two legs, not one.**
+
+- **The anchor gate is now two-legged.** `run_investigate` refused every run
+  without an email, username, phone or website, which made the new social
+  input usable only as a decoration on a conventional lookup. With no anchor,
+  **two** social legs are now enough; one is still refused, by name and with
+  the reason — a single account described alone is a profile lookup wearing
+  the word investigation, and the person block would be one account asserted
+  to be somebody.
+- **The model says whose claim the grouping is.** A run with no anchor gets a
+  note on the person: "the accounts are grouped because they were provided
+  together, not because anything independent ties them to one person". The
+  tiers do the rest — a two-leg run of `@jack` on X and Keybase reaches
+  `high` only because Keybase's signed proof names `github.com/jacktasia`,
+  not because the handles match.
+- **The form takes a list.** The investigation panel's single platform/handle
+  pair became repeatable leg blocks ("+ Add another social leg", removable,
+  capped at the server's six, each new select filled from the same registry).
+  `socialLegsPayload()` reads the rows into `social: [{platform, handle}]`,
+  and a row with no handle — or no platform — is not a leg.
+- **An anchorless run still has a name.** Exports, the stored case and the
+  summary were titled with `", ".join(inputs)`; with no inputs that was an
+  empty string. They now use the handles the run covered, and a leg that
+  failed contributes its platform only — naming a handle it never read would
+  put words in the snapshot's mouth.
+
+**Dead-scaffolding sweep (before any new surface lands).**
+
+- **The social panel's removed options form is gone from the JS, not just the
+  template.** `setSocialPlaceholder`, the `[data-flag]` reader in
+  `buildCheckPayload`, the `[data-browser-only]` loop in `showCaps`, the
+  options line in `setScanMode` and the `form#form-social` submit binding all
+  looked up elements `index.html` has not carried since tracked targets
+  replaced the free-form social run. Every one was a silent no-op:
+  `getElementById` returned null and each call site null-guarded, which is
+  why a green suite never noticed. `buildCheckPayload` carries only the burner
+  and the collection options that have a control on the panel — a payload can
+  no longer claim a `deep`/`media` collection that never ran.
+- **Six unreachable stylesheet blocks deleted** (`.social-active` and its
+  `::before`, `.social-avatar`, `.burner-row`, `.result-card .status-warn`,
+  `.res-headline`, `.res-rank`): the rules for a platform header, a burner row
+  and a ranked-results list no markup has carried for releases.
+- **Five dead `id=` attributes removed** (`versionChip`, `statGrid`,
+  `socialLastCheck`, `socialBaselineLine`, `burnerSettings`). `#socialWhen`
+  rewrites its own children, so the two span ids could never have been read.
+- **Three frontend tests that asserted the phantom form were rewritten, not
+  deleted** — they pinned an options contract the app no longer has. They now
+  pin the live one: the capability line describes the platform, a tab wins
+  before the registry answers, and a check payload invents no flags.
+- **`SOCIAL_FALLBACK_LABELS` gained `x`** — the pre-registry label map had
+  never been taught the newest platform (caught by the rewritten test).
+
+What the sweep deliberately left alone, because it is load-bearing rather
+than dead: the vendored engines behind `modules/`, and the read-compat layer
+that lets runs written by older builds still list, diff and delete
+(`lens_extender.store`, the `ip` entity branch, the vault's one-time Lens
+config import).
+
+**The per-check options have controls again, on the platform that reads them.**
+
+- **Headless / Deep pass / Download media are on the social panel**, wired to
+  the three keys `social/harness.py`'s `_cfg_for` actually reads (`headless`,
+  `deep`, `media`). The engines accepted them all along and the dashboard had
+  no way to send them since tracked targets replaced the free-form run — which
+  also left the media panel telling the operator to "enable Download Media"
+  with no control to enable.
+- **Shown only where a session exists.** The row follows the registry's
+  `browser` flag, not a hardcoded platform list, and `buildCheckPayload` sends
+  the three keys only for a browser platform: a keyless adapter has no window
+  to hide and no files to download, so it is never handed options that would
+  be ignored.
+- **The defaults change nothing that already happened** — headed, no deep
+  pass, no downloads. `download_media` is `true` in InstaCloak's own config,
+  but the harness has always defaulted it off for dashboard checks: keeping
+  files is an explicit yes.
+- **The choice is sticky** (`localStorage`, like the burner), because it
+  describes how a target should be watched, not how one click behaves.
+- **Headless still loses to a burner login, and says so.** `_cfg_for` forces
+  headed when a login is enabled — the challenge hand-off polls a visible
+  window for 120 seconds — and the check carries that note, so an option that
+  reads as "on" is explained rather than silently dropped.
+- **A dead call the sweep left behind.** `loadSocialPlatforms` still called
+  `setSocialPlaceholder(want)` after the function itself was deleted, so the
+  registry answered and then the chain threw: no Targets picker, no
+  social-leg picker, no capability line. It was not a silent no-op like the
+  others — it was a `ReferenceError` behind a `.then`. The chain now returns
+  its promise, and a frontend test drives it end to end so a half-wired
+  registry fails the suite instead of the page.
+
+**Security and bug audit: four fixes, each pinned by a test.**
+
+- **Copy JSON never worked.** The button was rendered with an inline
+  `onclick`, and this app's own CSP is `script-src 'self'` with no
+  `'unsafe-inline'` — the handler could not run. It is now a delegated
+  `data-copy-id` button, and it copies *its own card's* raw JSON rather than
+  the last `<pre>` in the container (which could be another card's run log).
+  A denied clipboard now says so instead of looking like a dead button.
+- **`identity.resolve` could raise on a stored snapshot.** `walls` was
+  assumed to be a mapping, so a payload written by another build — or a
+  broken adapter — raised `AttributeError` and cost the caller the whole
+  person block. Every nested shape in a social leg is now checked.
+- **Unbounded caller-supplied list.** The investigation's `social` array was
+  validated in full before being cut to six legs, so a large body could spend
+  the server's time on entries that could never run. The walk is bounded and
+  the truncation is reported.
+- **Bodies and token guesses are bounded.** `MAX_CONTENT_LENGTH` is 1 MiB —
+  no route accepts a file — and a non-loopback client that fails the token
+  ten times in a minute gets `429` until the window passes. Loopback is
+  exempt on purpose: a local process can already read this process's
+  environment and the vault. A correct token clears the count.
+
+Checked and left alone, because they hold: SQL (every statement
+parameterised), the media route (snapshot allowlist + `realpath` + root
+containment), the vault (`0600` at creation), export paths
+(`safe_name`/`_slug`), the proxy scheme/host allowlist, Mastodon instance
+hosts (public DNS names only — no IP literals, ports or paths), X handles
+(`[A-Za-z0-9_]{1,15}` before they reach a URL), `escapeHtml`/`safeHref` on
+every remote value, and the absence of `eval`, `new Function`,
+`document.write` and shell strings in the application code.
+
+Verified live against `@jack`: profile, 40 posts, ISO join date, the
+bio t.co/expansion duplicate collapsed to one link, both lists walled.
+`tests/run_tests.py` — **780 checks, 0 failed** (was 718); `ruff` and `mypy`
+clean.
+
 ## 1.6.2 — 2026-11-08
 
 **Copy JSON works under the dashboard's CSP, and the README shows 1.6.**

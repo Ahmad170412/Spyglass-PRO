@@ -159,28 +159,6 @@ body {
   color: var(--fg);
 }
 
-/* Social panel: active platform name (the sidebar tab is the picker). */
-.social-active {
-  font-size: 15px;
-  font-weight: 700;
-  letter-spacing: 1.5px;
-  text-transform: uppercase;
-  color: var(--fg);
-  margin: 0;
-}
-
-.social-active::before {
-  content: '';
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 8px var(--accent);
-  margin-right: 8px;
-  vertical-align: 2px;
-}
-
 /* Social panel: capability hint under the platform select. */
 .panel-hint {
   max-width: 420px;
@@ -189,14 +167,6 @@ body {
   line-height: 1.5;
   color: var(--fg-dim);
   text-align: center;
-}
-
-.social-avatar {
-  width: 64px;
-  height: 64px;
-  border-radius: 50%;
-  border: 1px solid var(--border);
-  object-fit: cover;
 }
 
 .post-list {
@@ -474,12 +444,6 @@ body {
   accent-color: var(--accent);
 }
 
-/* ── Burner login (Instagram) ── */
-.burner-row {
-  border-top: 1px solid var(--border);
-  padding-top: 16px;
-}
-
 /* ── Buttons ── */
 .btn {
   display: inline-flex;
@@ -612,6 +576,7 @@ body {
 .social-when b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
 .social-when .past, .social-when .past b { color: var(--accent); }
 
+
 /* Enhanced social panel header styling */
 .social-head {
   display: flex;
@@ -648,6 +613,14 @@ body {
   border-right: 3px solid var(--accent);
   border-radius: 2px;
 }
+/* Social legs are repeatable blocks: a second (and further) account reads as
+   a continuation of the form, not as another unrelated section. */
+.leg-block + .leg-block {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-soft);
+}
+.check-options { margin: 2px 0 16px; }
 .check-options .form-row { margin-bottom: 10px; }
 /* Options read as a tidy left-aligned column set, not a centered flex row
    that orphans its last item onto a line of its own. */
@@ -1437,7 +1410,6 @@ body {
 }
 
 .result-card .status-ok { color: var(--accent); }
-.result-card .status-warn { color: var(--fg); }
 .result-card .status-err { color: var(--accent); }
 
 /* ── Result card: findings on the face, machinery in the drawers ── */
@@ -1767,12 +1739,6 @@ body {
   text-align: left;
 }
 
-.res-headline {
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--fg);
-}
-
 .res-list {
   padding-left: 18px;
   font-size: 13px;
@@ -1782,16 +1748,6 @@ body {
 
 .res-list li {
   margin-bottom: 5px;
-}
-
-.res-rank {
-  list-style: none;
-  padding-left: 0;
-}
-
-.res-rank li {
-  font-family: var(--mono);
-  font-size: 12px;
 }
 
 /* ── Confirmation dialog ── */

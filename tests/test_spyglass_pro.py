@@ -20,6 +20,7 @@ from unittest import mock
 
 import helpers  # noqa: F401  — puts spyglass_pro/modules on sys.path
 
+import spyglass_pro.app as app_mod
 from spyglass_pro import runner
 from spyglass_pro.app import _mask_proxy, _validate_proxy, app, bind_config
 from spyglass_pro.app import run as app_run
@@ -107,6 +108,51 @@ class TokenGateTest(unittest.TestCase):
         """The shell must load so the JS can prompt for the token."""
         with mock.patch.dict(os.environ, {"SPYGLASS_PRO_TOKEN": "s3cret"}):
             self.assertEqual(self.client.get("/").status_code, 200)
+
+    # ── failed-token throttle ──
+    #
+    # The token is the only credential, so guesses are bounded for network
+    # clients. Loopback is exempt: a local process can already read the
+    # environment the token lives in.
+
+    REMOTE = {"REMOTE_ADDR": "203.0.113.9"}
+
+    def _attempt(self, token, base=None):
+        # `base={}` means "the client's default peer", which is loopback —
+        # `base or` would silently swap in the remote address instead.
+        return self.client.get("/api/status?token=" + token,
+                               environ_base=self.REMOTE if base is None else base)
+
+    def test_remote_guesses_are_throttled(self):
+        app_mod._AUTH_FAILURES.clear()
+        self.addCleanup(app_mod._AUTH_FAILURES.clear)
+        with mock.patch.dict(os.environ, {"SPYGLASS_PRO_TOKEN": "s3cret"}):
+            for _ in range(app_mod._AUTH_MAX_FAILURES):
+                self.assertEqual(self._attempt("nope").status_code, 401)
+            self.assertEqual(self._attempt("nope").status_code, 429)
+            # The door stays shut until the window passes — that includes a
+            # correct token, which is what makes the limit worth anything.
+            self.assertEqual(self._attempt("s3cret").status_code, 429)
+
+    def test_loopback_is_never_throttled(self):
+        app_mod._AUTH_FAILURES.clear()
+        self.addCleanup(app_mod._AUTH_FAILURES.clear)
+        with mock.patch.dict(os.environ, {"SPYGLASS_PRO_TOKEN": "s3cret"}):
+            for _ in range(app_mod._AUTH_MAX_FAILURES * 3):
+                self.assertEqual(self._attempt("nope", base={}).status_code, 401)
+            self.assertEqual(self._attempt("s3cret", base={}).status_code, 200)
+
+    def test_a_correct_token_clears_the_count(self):
+        app_mod._AUTH_FAILURES.clear()
+        self.addCleanup(app_mod._AUTH_FAILURES.clear)
+        with mock.patch.dict(os.environ, {"SPYGLASS_PRO_TOKEN": "s3cret"}):
+            for _ in range(app_mod._AUTH_MAX_FAILURES - 1):
+                self.assertEqual(self._attempt("nope").status_code, 401)
+            self.assertEqual(self._attempt("s3cret").status_code, 200)
+            # The budget is refilled, not merely paused.
+            for _ in range(app_mod._AUTH_MAX_FAILURES - 1):
+                self.assertEqual(self._attempt("nope").status_code, 401)
+            self.assertEqual(self._attempt("nope").status_code, 401)
 
 
 class BindConfigTest(unittest.TestCase):
@@ -1018,10 +1064,21 @@ class SecurityHeaderTest(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", csp)
         self.assertIn("script-src 'self'", csp)
         self.assertNotIn("'unsafe-eval'", csp)
+        # No inline script may run: the dashboard's own handlers are all
+        # addEventListener (a Copy JSON button once relied on onclick and was
+        # dead because of this very directive).
+        self.assertNotIn("'unsafe-inline'", csp.split("script-src")[1].split(";")[0])
 
     def test_api_responses_carry_them_too(self):
         resp = self.client.get("/api/status")
         self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+
+    def test_oversized_body_is_refused(self):
+        """No route takes a file, so a body ceiling costs nothing and removes
+        the cheapest memory exhaustion there is."""
+        big = "x" * (app.config["MAX_CONTENT_LENGTH"] + 1)
+        resp = self.client.post("/api/investigate/run", json={"email": big})
+        self.assertEqual(resp.status_code, 413)
 
 
 if __name__ == "__main__":
