@@ -8,9 +8,10 @@ import time
 
 from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
 
-from spyglass_pro import __version__, runner, scope
+from spyglass_pro import __version__, jobs, runner, scope, social_ops
 from spyglass_pro.auth import gate_request
 from spyglass_pro.config import _mask_proxy, _validate_proxy, bind_config
+from spyglass_pro.errors import _safe_error
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 # Random per-process key unless explicitly configured. The dashboard
@@ -56,11 +57,11 @@ _TOOL_PROBES = {
 def _job_response(result):
     """Serve a job result, mapping a queue rejection to HTTP 429.
 
-    run_job marks refusals with runner.REJECTED_KEY. Returning them as 429 lets
+    run_job marks refusals with jobs.REJECTED_KEY. Returning them as 429 lets
     a client tell "server is busy, retry" apart from "the scan ran and failed",
     which a 200 carrying an "error" key does not convey.
     """
-    if isinstance(result, dict) and result.pop(runner.REJECTED_KEY, False):
+    if isinstance(result, dict) and result.pop(jobs.REJECTED_KEY, False):
         return jsonify(result), 429
     return jsonify(result)
 
@@ -86,36 +87,36 @@ def _wants_async(data=None):
 def _submit_or_run(fn, *args, pool=None, _data=None):
     """Shared helper: 202 + job_id when async requested, else blocking."""
     if _wants_async(_data):
-        result = runner.submit_job(fn, *args, pool=pool)
-        if isinstance(result, dict) and result.pop(runner.REJECTED_KEY, False):
+        result = jobs.submit_job(fn, *args, pool=pool)
+        if isinstance(result, dict) and result.pop(jobs.REJECTED_KEY, False):
             return jsonify(result), 429
         return jsonify(result), 202
-    if pool is not None and pool is not runner.JOB_POOL:
+    if pool is not None and pool is not jobs.JOB_POOL:
         # Sync social path runs in its isolated pool so a long browser
         # collection does not hold a generic scan worker. Same MAX_QUEUE
         # back-pressure as run_job, same flattened error cap.
-        with runner._JOB_LOCK:
-            if runner._PENDING >= runner.MAX_QUEUE:
+        with jobs._JOB_LOCK:
+            if jobs._PENDING >= jobs.MAX_QUEUE:
                 return jsonify({"error": f"{getattr(fn, '__name__', 'job')} rejected: "
-                                         f"job queue full ({runner.MAX_QUEUE} pending)"}), 429
-            runner._PENDING += 1
+                                         f"job queue full ({jobs.MAX_QUEUE} pending)"}), 429
+            jobs._PENDING += 1
         holder = {}
         try:
             fut = pool.submit(fn, *args)
-            holder["result"] = fut.result(timeout=runner.JOB_TIMEOUT)
+            holder["result"] = fut.result(timeout=jobs.JOB_TIMEOUT)
         except Exception as exc:
             from concurrent.futures import TimeoutError as _TE
             if isinstance(exc, _TE):
                 holder["result"] = {"error": f"{getattr(fn, '__name__', 'job')} timed out "
-                                              f"after {int(runner.JOB_TIMEOUT)}s"}
+                                              f"after {int(jobs.JOB_TIMEOUT)}s"}
             else:
                 holder["result"] = {"error": f"{getattr(fn, '__name__', 'job')} failed: "
-                                              f"{runner._safe_error(exc)}"}
+                                              f"{_safe_error(exc)}"}
         finally:
-            with runner._JOB_LOCK:
-                runner._PENDING -= 1
+            with jobs._JOB_LOCK:
+                jobs._PENDING -= 1
         return _job_response(holder["result"])
-    return _job_response(runner.run_job(fn, *args))
+    return _job_response(jobs.run_job(fn, *args))
 
 
 
@@ -177,11 +178,11 @@ def api_status():
     tools["blackbird"] = _blackbird_present()
     platforms = []
     try:
-        platforms = runner.social_platforms()
+        platforms = social_ops.social_platforms()
     except Exception:
         platforms = []
-    with runner._JOB_LOCK:
-        pending = runner._PENDING
+    with jobs._JOB_LOCK:
+        pending = jobs._PENDING
     return jsonify({
         "status": "ok",
         "version": __version__,
@@ -195,11 +196,11 @@ def api_status():
         # The UI stops adding leg rows here instead of hardcoding six: the
         # server already rejects the seventh leg, so a client-side copy of
         # the number is a second source of truth that drifts silently.
-        "max_social_legs": runner._MAX_SOCIAL_LEGS,
+        "max_social_legs": social_ops.MAX_SOCIAL_LEGS,
         "tools": tools,
         "missing_tools": sorted(name for name, found in tools.items() if not found),
         "degraded": _degraded(tools),
-        "queue": {"pending": pending, "max_queue": runner.MAX_QUEUE,
+        "queue": {"pending": pending, "max_queue": jobs.MAX_QUEUE,
                   "workers": 3, "social_workers": 1},
     })
 
@@ -437,8 +438,8 @@ def api_investigate_run():
     payload.pop("async", None)
     # _data carries the original for the async flag; payload is engine-clean.
     if _wants_async(data):
-        result = runner.submit_job(runner.run_investigate, payload)
-        if isinstance(result, dict) and result.pop(runner.REJECTED_KEY, False):
+        result = jobs.submit_job(runner.run_investigate, payload)
+        if isinstance(result, dict) and result.pop(jobs.REJECTED_KEY, False):
             return jsonify(result), 429
         return jsonify(result), 202
     return _submit_or_run(runner.run_investigate, payload)
@@ -447,7 +448,7 @@ def api_investigate_run():
 @app.route("/api/social/platforms")
 def api_social_platforms():
     """Platforms the social harness can collect, with their capabilities."""
-    return jsonify(runner.social_platforms())
+    return jsonify(social_ops.social_platforms())
 
 
 # ─── tracked targets (CHECK AGAIN) ────────────────────────
@@ -474,7 +475,7 @@ def api_social_targets():
             return jsonify(tracking.list_targets())
         except Exception as exc:
             return jsonify({"error": f"target store unavailable: "
-                                     f"{runner._safe_error(exc)}"}), 500
+                                     f"{_safe_error(exc)}"}), 500
     data = request.get_json(silent=True) or {}
     platform = (data.get("platform") or "").strip()
     handle = (data.get("handle") or "").strip()
@@ -528,7 +529,7 @@ def api_social_target(target_id):
         target["last_diff"] = hist[0]["diff"] if hist else None
         return jsonify(target)
     except Exception as exc:
-        return jsonify({"error": runner._safe_error(exc)}), 500
+        return jsonify({"error": _safe_error(exc)}), 500
 
 
 # ─── Downloaded media (Instagram stories / post files) ─────────────
@@ -643,35 +644,35 @@ def api_social_target_check(target_id):
         if _social_tracking().get_target(target_id) is None:
             return jsonify({"error": f"unknown target #{target_id}"}), 404
     except Exception as exc:
-        return jsonify({"error": runner._safe_error(exc)}), 500
-    return _submit_or_run(runner.check_social_target, target_id, data,
-                          pool=runner.SOCIAL_POOL, _data=raw)
+        return jsonify({"error": _safe_error(exc)}), 500
+    return _submit_or_run(social_ops.check_social_target, target_id, data,
+                          pool=jobs.SOCIAL_POOL, _data=raw)
 
 
 @app.route("/api/healthz")
 def api_healthz():
     """Liveness + pool saturation for prod servers and load balancers."""
-    with runner._JOB_LOCK:
-        pending = runner._PENDING
+    with jobs._JOB_LOCK:
+        pending = jobs._PENDING
     return jsonify({
         "status": "ok",
         "version": __version__,
-        "queue": {"pending": pending, "max_queue": runner.MAX_QUEUE,
+        "queue": {"pending": pending, "max_queue": jobs.MAX_QUEUE,
                   "workers": 3, "social_workers": 1,
-                  "job_timeout": runner.JOB_TIMEOUT},
+                  "job_timeout": jobs.JOB_TIMEOUT},
     })
 
 
 @app.route("/api/jobs")
 def api_jobs():
     """Newest-first snapshot of the async job registry (no full results)."""
-    return jsonify(runner.list_jobs(request.args.get("limit", 50)))
+    return jsonify(jobs.list_jobs(request.args.get("limit", 50)))
 
 
 @app.route("/api/job/<job_id>")
 def api_job(job_id):
     """Poll one async job. 200 when done, 202 while running."""
-    job = runner.get_job(job_id)
+    job = jobs.get_job(job_id)
     err = job.get("error") or ""
     if err.startswith("unknown job"):
         return jsonify(job), 404
@@ -683,7 +684,7 @@ def api_job(job_id):
 @app.route("/api/job/<job_id>", methods=["DELETE"])
 def api_job_forget(job_id):
     """Drop a finished job from the in-memory registry."""
-    result = runner.forget_job(job_id)
+    result = jobs.forget_job(job_id)
     if "error" in result:
         code = 404 if "unknown job" in result["error"] else 409
         return jsonify(result), code
@@ -697,7 +698,7 @@ def api_job_forget(job_id):
 # bounded like the job queue is: past the limit the client gets 429 and
 # falls back to polling /api/job/<id>, which reports the same progress
 # incrementally. Back-pressure, not a hidden thread pile-up.
-_MAX_STREAMS = runner.env_number("SPYGLASS_PRO_MAX_STREAMS", 4, int, minimum=1)
+_MAX_STREAMS = jobs.env_number("SPYGLASS_PRO_MAX_STREAMS", 4, int, minimum=1)
 _STREAM_LOCK = threading.Lock()
 _ACTIVE_STREAMS = 0
 
@@ -722,7 +723,7 @@ def api_stream(job_id):
     EventSource, which cannot send one.
     """
     global _ACTIVE_STREAMS
-    job = runner.get_job(job_id)
+    job = jobs.get_job(job_id)
     if job.get("job_id") != job_id:
         return jsonify(job), 404
     with _STREAM_LOCK:
@@ -741,7 +742,7 @@ def api_stream(job_id):
             seen = 0
             beat = time.time()
             while True:
-                current = runner.get_job(job_id)
+                current = jobs.get_job(job_id)
                 if current.get("job_id") != job_id:
                     # Pruned mid-stream (TTL or the 200-job cap): say so
                     # rather than silently closing on a half-finished view.
@@ -757,7 +758,7 @@ def api_stream(job_id):
                 if time.time() - beat >= 15:
                     yield ": ping\n\n"
                     beat = time.time()
-                runner.wait_progress(job_id, timeout=1.0)
+                jobs.wait_progress(job_id, timeout=1.0)
         finally:
             with _STREAM_LOCK:
                 _ACTIVE_STREAMS -= 1
@@ -811,7 +812,7 @@ def serve_config():
     server = os.environ.get("SPYGLASS_PRO_SERVER", "auto").strip().lower()
     if server not in ("auto", "flask", "waitress"):
         server = "auto"
-    threads = runner.env_number("SPYGLASS_PRO_THREADS", 8, int, minimum=1)
+    threads = jobs.env_number("SPYGLASS_PRO_THREADS", 8, int, minimum=1)
     return host, port, debug, server, threads
 
 

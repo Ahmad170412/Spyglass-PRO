@@ -22,7 +22,7 @@ from unittest import mock
 import helpers  # noqa: F401  — puts spyglass_pro/modules on sys.path
 
 import spyglass_pro.auth as auth_mod
-from spyglass_pro import case_store, runner
+from spyglass_pro import case_store, jobs, runner, social_ops
 from spyglass_pro.app import _mask_proxy, _validate_proxy, app, bind_config
 from spyglass_pro.app import run as app_run
 
@@ -189,13 +189,13 @@ class BindConfigTest(unittest.TestCase):
         """An optional tuning knob must not crash the server at import."""
         with mock.patch.dict(os.environ, {"SPYGLASS_TEST_JUNK": "lots"}):
             self.assertEqual(
-                runner.env_number("SPYGLASS_TEST_JUNK", 16, int, minimum=1), 16)
+                jobs.env_number("SPYGLASS_TEST_JUNK", 16, int, minimum=1), 16)
         with mock.patch.dict(os.environ, {"SPYGLASS_TEST_JUNK": "7"}):
             self.assertEqual(
-                runner.env_number("SPYGLASS_TEST_JUNK", 16, int, minimum=1), 7)
+                jobs.env_number("SPYGLASS_TEST_JUNK", 16, int, minimum=1), 7)
         with mock.patch.dict(os.environ, {"SPYGLASS_TEST_JUNK": "0"}):
             self.assertEqual(
-                runner.env_number("SPYGLASS_TEST_JUNK", 16, int, minimum=1), 1)
+                jobs.env_number("SPYGLASS_TEST_JUNK", 16, int, minimum=1), 1)
 
 
 class JobPoolTest(unittest.TestCase):
@@ -210,18 +210,18 @@ class JobPoolTest(unittest.TestCase):
         self.assertEqual(result, {"error": "unknown module: evil"})
 
     def test_timeout_releases_the_caller(self):
-        with mock.patch.object(runner, "JOB_TIMEOUT", 0.2):
-            result = runner.run_job(time.sleep, 5)
+        with mock.patch.object(jobs, "JOB_TIMEOUT", 0.2):
+            result = jobs.run_job(time.sleep, 5)
         self.assertIn("timed out", result["error"])
 
     def test_queue_cap_rejects(self):
-        with mock.patch.object(runner, "MAX_QUEUE", 1), \
-             mock.patch.object(runner, "_PENDING", 1):
-            result = runner.run_job(lambda: {"ok": True})
+        with mock.patch.object(jobs, "MAX_QUEUE", 1), \
+             mock.patch.object(jobs, "_PENDING", 1):
+            result = jobs.run_job(lambda: {"ok": True})
         self.assertIn("queue full", result["error"])
 
     def test_successful_job_returns_result(self):
-        self.assertEqual(runner.run_job(lambda: {"ok": 1}), {"ok": 1})
+        self.assertEqual(jobs.run_job(lambda: {"ok": 1}), {"ok": 1})
 
     def test_queue_rejection_is_marked_for_http_429(self):
         """A refusal must be distinguishable from a scan that ran and failed.
@@ -230,13 +230,13 @@ class JobPoolTest(unittest.TestCase):
         cannot tell back-pressure from a real error and would treat a busy
         server as a successful request with a broken payload.
         """
-        with mock.patch.object(runner, "MAX_QUEUE", 1), \
-             mock.patch.object(runner, "_PENDING", 1):
-            result = runner.run_job(lambda: {"ok": True})
-        self.assertTrue(result[runner.REJECTED_KEY])
+        with mock.patch.object(jobs, "MAX_QUEUE", 1), \
+             mock.patch.object(jobs, "_PENDING", 1):
+            result = jobs.run_job(lambda: {"ok": True})
+        self.assertTrue(result[jobs.REJECTED_KEY])
 
     def test_successful_job_is_not_marked_rejected(self):
-        self.assertNotIn(runner.REJECTED_KEY, runner.run_job(lambda: {"ok": 1}))
+        self.assertNotIn(jobs.REJECTED_KEY, jobs.run_job(lambda: {"ok": 1}))
 
 
 class TargetValidationTest(unittest.TestCase):
@@ -330,7 +330,7 @@ class TargetValidationTest(unittest.TestCase):
                              {"website": mock.Mock(return_value={"ok": True})}):
             result = runner.run_spyglass("website", "a" * 700, {})
         self.assertIn("error", result)
-        self.assertNotIn(runner.REJECTED_KEY, result)
+        self.assertNotIn(jobs.REJECTED_KEY, result)
 
 
 class IdentifierValidationTest(unittest.TestCase):
@@ -358,17 +358,17 @@ class QueueRejectionHttpTest(unittest.TestCase):
         self.client = app.test_client()
 
     def test_queue_full_returns_429(self):
-        with mock.patch.object(runner, "MAX_QUEUE", 1), \
-             mock.patch.object(runner, "_PENDING", 1):
+        with mock.patch.object(jobs, "MAX_QUEUE", 1), \
+             mock.patch.object(jobs, "_PENDING", 1):
             resp = self.client.get("/api/spyglass/run?module=website&target=example.com")
         self.assertEqual(resp.status_code, 429)
         self.assertIn("queue full", resp.get_json()["error"])
 
     def test_sentinel_is_not_leaked_to_clients(self):
-        with mock.patch.object(runner, "MAX_QUEUE", 1), \
-             mock.patch.object(runner, "_PENDING", 1):
+        with mock.patch.object(jobs, "MAX_QUEUE", 1), \
+             mock.patch.object(jobs, "_PENDING", 1):
             resp = self.client.get("/api/spyglass/run?module=website&target=example.com")
-        self.assertNotIn(runner.REJECTED_KEY, resp.get_json())
+        self.assertNotIn(jobs.REJECTED_KEY, resp.get_json())
 
     def test_invalid_target_returns_200_with_error(self):
         """Validation failure is a client mistake, not server back-pressure,
@@ -469,13 +469,13 @@ class AsyncJobPollTest(unittest.TestCase):
         done = {"job_id": "abc123", "name": "run_spyglass", "status": "done",
                 "created_at": 0, "result": {"summary": "ok"}, "error": None,
                 "progress": ["starting opsec recon for self"]}
-        with mock.patch.object(runner, "get_job", return_value=dict(done)):
+        with mock.patch.object(jobs, "get_job", return_value=dict(done)):
             resp = self.client.get("/api/job/abc123")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["status"], "done")
 
     def test_poll_unknown_job_returns_404(self):
-        with mock.patch.object(runner, "get_job",
+        with mock.patch.object(jobs, "get_job",
                                return_value={"error": "unknown job: nope"}):
             resp = self.client.get("/api/job/nope")
         self.assertEqual(resp.status_code, 404)
@@ -487,11 +487,11 @@ class AsyncJobPollTest(unittest.TestCase):
         def job():
             return {"summary": "ok"}
 
-        job_id = runner.submit_job(job)["job_id"]
+        job_id = jobs.submit_job(job)["job_id"]
         deadline = time.time() + 20
-        while runner.get_job(job_id).get("status") != "done" and time.time() < deadline:
+        while jobs.get_job(job_id).get("status") != "done" and time.time() < deadline:
             time.sleep(0.05)
-        self.assertEqual(runner.get_job(job_id).get("status"), "done")
+        self.assertEqual(jobs.get_job(job_id).get("status"), "done")
         resp = self.client.get(f"/api/stream/{job_id}")
         self.assertEqual(resp.status_code, 200)
         self.assertNotIn("Connection", resp.headers)
@@ -858,7 +858,7 @@ class AsyncSubmitTest(unittest.TestCase):
         self.client = app.test_client()
 
     def test_async_submit_returns_202_with_job_id(self):
-        with mock.patch.object(runner, "submit_job",
+        with mock.patch.object(jobs, "submit_job",
                                return_value={"job_id": "job-1", "status": "running"}):
             resp = self.client.get("/api/spyglass/run?module=website&target=example.com&async=1")
         self.assertEqual(resp.status_code, 202)
@@ -866,11 +866,11 @@ class AsyncSubmitTest(unittest.TestCase):
 
     def test_async_submit_queue_full_returns_429_without_leaking_sentinel(self):
         refused = {"error": "run_spyglass rejected: job queue full (16 pending)"}
-        refused[runner.REJECTED_KEY] = True
-        with mock.patch.object(runner, "submit_job", return_value=dict(refused)):
+        refused[jobs.REJECTED_KEY] = True
+        with mock.patch.object(jobs, "submit_job", return_value=dict(refused)):
             resp = self.client.get("/api/spyglass/run?module=website&target=example.com&async=1")
         self.assertEqual(resp.status_code, 429)
-        self.assertNotIn(runner.REJECTED_KEY, resp.get_json())
+        self.assertNotIn(jobs.REJECTED_KEY, resp.get_json())
 
 
 class BlackbirdProbeAgreementTest(unittest.TestCase):
@@ -926,7 +926,7 @@ class AuditFixTest(unittest.TestCase):
     def test_social_handle_length_capped(self):
         from spyglass_pro.social import harness
         with mock.patch.object(harness, "collect") as collect:
-            result = runner.run_social("mastodon", "x" * 300, {})
+            result = social_ops.run_social("mastodon", "x" * 300, {})
         collect.assert_not_called()
         self.assertIn("too long", result["error"])
 
@@ -966,7 +966,7 @@ class SocialStoreTest(unittest.TestCase):
         fake = {"platform": "mastodon", "handle": "Gargron",                "found": True, "display_name": "Eugen",
                 "follower_count": 1}
         with mock.patch.object(harness, "collect", return_value=dict(fake)):
-            result = runner.run_social("mastodon", "Gargron", {"store": "1"})
+            result = social_ops.run_social("mastodon", "Gargron", {"store": "1"})
         self.assertIn("stored_run_id", result)
         cases = [c for c in runner.list_cases()
                  if c["qtype"] == "social_mastodon"]
@@ -981,7 +981,7 @@ class SocialStoreTest(unittest.TestCase):
         fake = {"platform": "bluesky", "handle": "x.bsky.social",
                 "found": True}
         with mock.patch.object(harness, "collect", return_value=dict(fake)):
-            result = runner.run_social("bluesky", "x.bsky.social", {})
+            result = social_ops.run_social("bluesky", "x.bsky.social", {})
         self.assertNotIn("stored_run_id", result)
         self.assertEqual(runner.list_cases(), [])
 
@@ -991,7 +991,7 @@ class SocialStoreTest(unittest.TestCase):
         with mock.patch.object(harness, "collect",
                                return_value={"error": "boom", "platform": "mastodon",
                                              "handle": "nobody"}):
-            result = runner.run_social("mastodon", "nobody", {"store": "1"})
+            result = social_ops.run_social("mastodon", "nobody", {"store": "1"})
         self.assertNotIn("stored_run_id", result)
         self.assertEqual(runner.list_cases(), [])
 

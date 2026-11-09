@@ -548,8 +548,7 @@ of the run.
 .venv/bin/python tests/run_tests.py
 ```
 
-tests/                     804 offline checks (run_tests.py)
-(API surface, auth gate, request-origin gate, proxy validation and masking,
+**804 offline checks** — the vendored engines' own suites plus the merge layer(API surface, auth gate, request-origin gate, proxy validation and masking,
 job pool, target validation, the exposure boundary, identity resolution, the
 vault, entity encryption, case queries, cross-platform filename and decoding
 behaviour) and the node-checked dashboard JS. No network, no browser, finishes
@@ -590,7 +589,11 @@ spyglass_pro/
   app.py                   Flask routes (config and the gate are below)
   auth.py                  token gate, failed-guess throttle, Host/Origin policy
   config.py                bind address, proxy validation and masking
-  runner.py                job pool (queue cap, timeouts), engine dispatch
+  runner.py                engine dispatch, target validation, the merge
+                           layer that turns both into a person model
+  jobs.py                  pools, queue cap, timeouts, async job registry
+  social_ops.py            social collection: one profile, one leg, one check
+  artifacts.py             report/JSON/CSV artifacts, proxy, facts attachment
   case_store.py            stored cases: list, delete, entity-index queries
   errors.py                one-line exception text for JSON responses
   identity.py              person resolution (spyglass.person/1)

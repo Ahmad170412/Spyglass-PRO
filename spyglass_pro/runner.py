@@ -35,12 +35,9 @@ import ipaddress
 import os
 import re
 import sys
-import threading
-import time
-import uuid
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from urllib.parse import urlsplit
+
+from spyglass_pro import artifacts, jobs, social_ops
 
 # Re-exported so ``runner.list_cases``-style callers (every case route in
 # ``app.py`` and the suite) keep working unchanged; the store logic itself
@@ -72,313 +69,9 @@ if MODULES_DIR not in sys.path:
 # to another.
 augment_path()
 
-# Bounded pool: a handful of concurrent heavy scans is plenty — a
-# username sweep across sherlock/maigret, a breach check, a browser
-# collection. Extra requests queue here instead of piling up work.
-JOB_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="spyglass-job")
-
-
-def env_number(name, default, cast=float, minimum=None):
-    """Read a numeric tuning knob from the environment, safely.
-
-    These knobs are optional: a typo'd ``SPYGLASS_PRO_MAX_QUEUE=lots``
-    used to raise ValueError at import time and take the whole server
-    down over a setting whose default was always fine. Junk now falls
-    back to the default; ``minimum`` clamps a value that is valid but
-    nonsensical (a queue cap of 0 would reject every job).
-    """
-    try:
-        value = cast(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        return default
-    if minimum is not None and value < minimum:
-        return minimum
-    return value
-
-# Dedicated single worker for browser-driven social collection. The social
-# harness serializes on its own lock already; giving it its own queue
-# keeps a long Instagram collection from starving the 3 generic workers,
-# and keeps a flood of generic scans from starving social.
-SOCIAL_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spyglass-social")
-
-# Queue cap: heavy jobs (a full username sweep runs many minutes at
-# worst) must not pile up unboundedly — a client that fires many
-# requests gets rejected once the pending queue is full instead of
-# stalling the whole server behind a mountain of scans.
-MAX_QUEUE = env_number("SPYGLASS_PRO_MAX_QUEUE", 16, int, minimum=1)
-# Wall-clock budget per job. The underlying future keeps running
-# (it cannot be cancelled mid-scan), but the requester is not held
-# hostage by a hung scan.
-JOB_TIMEOUT = env_number("SPYGLASS_PRO_JOB_TIMEOUT", 900.0, float)
-
-_JOB_LOCK = threading.Lock()
-_PENDING = 0
-
-# Thread-local progress sink. ``submit_job`` registers a per-job push
-# function here for the duration of one job's execution, so a
-# ``Progress`` created deep inside an engine still lands its lines in the
-# job record while the scan runs — not only in the final payload.
-_PROGRESS_HOOK = threading.local()
-
-
-# Sentinel key marking a result as "the server refused this, try again later"
-# rather than "the scan ran and failed". The Flask layer maps it to HTTP 429 so
-# an API client can distinguish back-pressure from a real scan error, which a
-# bare 200 carrying {"error": ...} does not allow.
-REJECTED_KEY = "_rejected"
-
-
-def _rejected(message):
-    return {"error": message, REJECTED_KEY: True}
-
-
-def run_job(fn, *args, **kwargs):
-    """Run ``fn`` in the job pool and block until it finishes.
-
-    Returns the runner's result dict; unexpected exceptions become
-    ``{"error": ...}`` so the dashboard never sees a 500.
-    """
-    global _PENDING
-    name = getattr(fn, "__name__", "job")
-    with _JOB_LOCK:
-        if _PENDING >= MAX_QUEUE:
-            return _rejected(f"{name} rejected: job queue full ({MAX_QUEUE} pending)")
-        _PENDING += 1
-
-    def _done(_fut):
-        global _PENDING
-        with _JOB_LOCK:
-            _PENDING -= 1
-
-    try:
-        fut = JOB_POOL.submit(fn, *args, **kwargs)
-    except Exception as exc:
-        with _JOB_LOCK:
-            _PENDING -= 1
-        return {"error": f"{name} rejected: {_safe_error(exc)}"}
-    fut.add_done_callback(_done)
-    try:
-        return fut.result(timeout=JOB_TIMEOUT)
-    except FutureTimeoutError:
-        return {"error": f"{name} timed out after {int(JOB_TIMEOUT)}s "
-                         "(the scan may still be running)"}
-    except Exception as exc:
-        return {"error": f"{name} failed: {_safe_error(exc)}"}
-
-
-# ─── async job registry (non-blocking API) ───────────────────────
-#
-# run_job() above blocks the HTTP worker until the scan finishes. Under
-# the Flask dev server — and under any threaded WSGI server — a handful
-# of concurrent long scans (username sweeps run minutes) exhausts HTTP
-# workers even though the pool already bounds scan concurrency.
-#
-# submit_job() instead queues the same runners and returns a job_id
-# immediately; the caller polls get_job(). The HTTP thread is freed,
-# the scan still honors MAX_QUEUE / JOB_TIMEOUT, and the sync API is
-# untouched. Code-only: in-memory registry, no Redis, no Docker.
-#
-# Known limitation (documented, not hidden): a timed-out scan keeps its
-# pool worker until the underlying function returns — Python threads
-# cannot be killed. The HTTP caller is released; pool capacity is not.
-
-_ASYNC_LOCK = threading.Lock()
-_ASYNC_JOBS: dict = {}
-_ASYNC_MAX_JOBS = env_number("SPYGLASS_PRO_MAX_JOBS", 200, int, minimum=1)
-_ASYNC_TTL = float(os.environ.get("SPYGLASS_PRO_JOB_TTL", "3600"))
-
-# One condition over the job registry: progress pushers and finished-job
-# callbacks notify it, stream readers wait on it (bounded, so a missed
-# notification costs one timeout, never a hung socket).
-_PROGRESS_COND = threading.Condition(_ASYNC_LOCK)
-
-
-def _prune_jobs(now=None):
-    now = now if now is not None else time.time()
-    with _ASYNC_LOCK:
-        ids = list(_ASYNC_JOBS.keys())
-        for job_id in ids:
-            job = _ASYNC_JOBS.get(job_id)
-            if job and (now - job.get("created_at", now)) > _ASYNC_TTL:
-                _ASYNC_JOBS.pop(job_id, None)
-        # Hard cap: drop oldest finished first, then oldest overall.
-        while len(_ASYNC_JOBS) > _ASYNC_MAX_JOBS:
-            oldest = min(_ASYNC_JOBS.items(),
-                         key=lambda kv: (kv[1].get("status") == "running",
-                                         kv[1].get("created_at", 0)))
-            _ASYNC_JOBS.pop(oldest[0], None)
-
-
-def submit_job(fn, *args, pool=None, **kwargs):
-    """Queue ``fn`` and return ``{"job_id": ..., "status": "running"}``.
-
-    Honors the same MAX_QUEUE back-pressure as run_job(); a full queue
-    returns ``{"error": ...}`` with REJECTED_KEY so Flask maps it to 429.
-    """
-    global _PENDING
-    name = getattr(fn, "__name__", "job")
-    target_pool = pool or JOB_POOL
-    with _JOB_LOCK:
-        if _PENDING >= MAX_QUEUE:
-            return _rejected(f"{name} rejected: job queue full ({MAX_QUEUE} pending)")
-        _PENDING += 1
-    _prune_jobs()
-    job_id = uuid.uuid4().hex
-    job = {"job_id": job_id, "name": name, "status": "running",
-           "created_at": time.time(), "result": None, "error": None,
-           "progress": []}
-    with _ASYNC_LOCK:
-        _ASYNC_JOBS[job_id] = job
-
-    def _push(line):
-        """Append one live progress line to this job's record."""
-        with _PROGRESS_COND:
-            stored = _ASYNC_JOBS.get(job_id)
-            if stored is None:  # pruned or already finished — nothing to do
-                return
-            stored.setdefault("progress", []).append(line)
-            _PROGRESS_COND.notify_all()
-
-    def _publish(*args, **kwargs):
-        # Thread-local: only this job's worker sees the sink, so parallel
-        # jobs never push into each other's records.
-        _PROGRESS_HOOK.push = _push
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            _PROGRESS_HOOK.push = None
-
-    try:
-        fut = target_pool.submit(_publish, *args, **kwargs)
-    except Exception as exc:
-        with _JOB_LOCK:
-            _PENDING -= 1
-        with _ASYNC_LOCK:
-            _ASYNC_JOBS.pop(job_id, None)
-        return {"error": f"{name} rejected: {_safe_error(exc)}"}
-
-    def _finish_async(_fut):
-        global _PENDING
-        try:
-            try:
-                result = _fut.result(timeout=JOB_TIMEOUT)
-            except FutureTimeoutError:
-                result = {"error": f"{name} timed out after {int(JOB_TIMEOUT)}s "
-                                   "(the scan may still be running)"}
-            except Exception as exc:
-                result = {"error": f"{name} failed: {_safe_error(exc)}"}
-            with _PROGRESS_COND:
-                stored = _ASYNC_JOBS.get(job_id)
-                if stored is not None:
-                    stored["status"] = "done"
-                    stored["result"] = result
-                    stored["finished_at"] = time.time()
-                # Notify even when the job was pruned: a stream waiting on
-                # this id must wake up and report it gone, not wait out its
-                # timeout every cycle.
-                _PROGRESS_COND.notify_all()
-        finally:
-            with _JOB_LOCK:
-                _PENDING -= 1
-
-    fut.add_done_callback(_finish_async)
-    return {"job_id": job_id, "status": "running", "name": name}
-
-
-def get_job(job_id):
-    """Return a snapshot of the stored job dict, or ``{"error": ...}``.
-
-    ``progress`` is copied: a stream reader must be able to iterate it
-    while the job's worker is still appending.
-    """
-    job_id = (job_id or "").strip()
-    if not job_id:
-        return {"error": "job_id required"}
-    with _ASYNC_LOCK:
-        job = _ASYNC_JOBS.get(job_id)
-        if job is None:
-            return {"error": f"unknown job: {job_id}"}
-        out = dict(job)
-        out["progress"] = list(job.get("progress") or [])
-        return out
-
-
-def wait_progress(job_id, timeout=1.0):
-    """Block until this job pushes a progress line, finishes, or the
-    timeout elapses. Returns False when the job no longer exists.
-
-    Stream readers loop on this instead of busy-polling: a line arrives
-    promptly, and a slow leg costs at most one timeout per check.
-    """
-    with _PROGRESS_COND:
-        if job_id not in _ASYNC_JOBS:
-            return False
-        _PROGRESS_COND.wait(timeout)
-        return True
-
-
-def list_jobs(limit=50):
-    """Newest-first snapshot of the in-memory job registry."""
-    try:
-        limit = max(1, min(int(limit), 200))
-    except (TypeError, ValueError):
-        limit = 50
-    with _ASYNC_LOCK:
-        jobs = list(_ASYNC_JOBS.values())
-    jobs.sort(key=lambda j: j.get("created_at", 0), reverse=True)
-    out = []
-    for job in jobs[:limit]:
-        entry = dict(job)
-        # Do not ship full results in the list view — poll one job for that.
-        if entry.get("result") is not None:
-            entry["has_result"] = True
-            entry.pop("result", None)
-        out.append(entry)
-    return out
-
-
-def forget_job(job_id):
-    """Drop a finished job from the registry. Running jobs are kept."""
-    job_id = (job_id or "").strip()
-    with _ASYNC_LOCK:
-        job = _ASYNC_JOBS.get(job_id)
-        if job is None:
-            return {"error": f"unknown job: {job_id}"}
-        if job.get("status") == "running":
-            return {"error": "job is still running and cannot be forgotten"}
-        _ASYNC_JOBS.pop(job_id, None)
-        return {"job_id": job_id, "forgotten": True}
-
-
-class Progress:
-    """Collects progress lines from a tool's terminal UI.
-
-    When the running job registered a sink (see ``submit_job``), each
-    line is also pushed into the job record so ``/api/stream`` can show
-    it live. Push failures must never fail the scan: the line is already
-    collected locally either way.
-    """
-
-    def __init__(self):
-        self.lines = []
-
-    def add(self, msg):
-        line = re.sub(r"\s+", " ", str(msg)).strip()
-        if not line:
-            return
-        self.lines.append(line)
-        push = getattr(_PROGRESS_HOOK, "push", None)
-        if push is not None:
-            try:
-                push(line)
-            except Exception:
-                pass
-
 
 # ─── shared helpers ────────────────────────────────────────────
 
-def _env_proxy():
-    return os.environ.get("SPYGLASS_PROXY") or os.environ.get("ALL_PROXY")
 
 
 def _apply_spyglass_proxy():
@@ -387,16 +80,10 @@ def _apply_spyglass_proxy():
         from spyglass_osint import utils
     except ImportError:
         return
-    proxy = _env_proxy()
+    proxy = artifacts.env_proxy()
     if proxy:
         utils.set_proxy(proxy)
 
-
-def _add_artifact(response, path, kind):
-    if path:
-        response.setdefault("artifacts", []).append(
-            {"kind": kind, "path": str(path)}
-        )
 
 
 # ─── Spyglass-OSINT ────────────────────────────────────────────
@@ -493,8 +180,6 @@ _SPYGLASS_HANDLERS = {
 # specific kind. A blanket "must look like a domain" rule would break the
 # first two.
 
-# Generous ceiling: no real email, handle, domain or phone number comes close.
-MAX_TARGET_LEN = 254  # the DNS name limit, the longest of these shapes
 
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?"
 _DOMAIN_RE = re.compile(rf"^(?:{_LABEL}\.)+[A-Za-z]{{2,63}}$")
@@ -539,7 +224,7 @@ def _looks_like_phone(value):
 
 def _is_identifier(value):
     """Email, phone (incl. international formats) or domain-shaped input."""
-    if not value or len(value) > MAX_TARGET_LEN:
+    if not value or len(value) > artifacts.MAX_TARGET_LEN:
         return False
     # Checked before the metacharacter gate: real phone formats use space,
     # parens and hyphen, which the gate would otherwise reject.
@@ -562,7 +247,7 @@ def _website_host(value):
     non-http(s) schemes and malformed URLs; IP-literal detection is the
     caller's job because the message differs.
     """
-    if not value or len(value) > MAX_TARGET_LEN:
+    if not value or len(value) > artifacts.MAX_TARGET_LEN:
         return None
     if any(ord(ch) < 32 or ch.isspace() for ch in value):
         return None
@@ -605,7 +290,7 @@ def _validate_target(module, target):
         # inspects the local machine, and the target is only a case-store label.
         # A long value here is not a lookup key, it is junk that produced
         # authoritative-looking geo/ISP output about the operator's own IP.
-        if len(target) > MAX_TARGET_LEN:
+        if len(target) > artifacts.MAX_TARGET_LEN:
             return (f"opsec: target is ignored by this module and is too long "
                     f"({len(target)} characters); run it with no target")
         return None
@@ -619,9 +304,9 @@ def _validate_target(module, target):
     if not target:
         return f"{module}: a target is required"
 
-    if len(target) > MAX_TARGET_LEN:
+    if len(target) > artifacts.MAX_TARGET_LEN:
         return (f"{module}: target is too long ({len(target)} characters, "
-                f"maximum {MAX_TARGET_LEN})")
+                f"maximum {artifacts.MAX_TARGET_LEN})")
 
     if module == "website":
         # Domain-only: a direct IP is not a website target.
@@ -658,7 +343,7 @@ def run_spyglass(module, target, flags):
     invalid = _validate_target(module, target)
     if invalid:
         return {"error": invalid}
-    progress = Progress()
+    progress = jobs.Progress()
     progress.add(f"starting {module} recon for {target or '(self)'}")
     _apply_spyglass_proxy()
     try:
@@ -683,11 +368,11 @@ def _finish(result, qtype, target, flags, progress):
             from spyglass_osint import export, store
             from spyglass_osint import report as report_mod
             if flags.get("json"):
-                _add_artifact(response, export.json_output(result, target, qtype), "json")
+                artifacts.add_artifact(response, export.json_output(result, target, qtype), "json")
             if flags.get("csv"):
-                _add_artifact(response, export.csv_output(result, target, qtype), "csv")
+                artifacts.add_artifact(response, export.csv_output(result, target, qtype), "csv")
             if flags.get("report"):
-                _add_artifact(response, report_mod.write_report(result, qtype, target), "report")
+                artifacts.add_artifact(response, report_mod.write_report(result, qtype, target), "report")
             if flags.get("store"):
                 run_id = store.store_result(result, qtype, target)
                 if run_id:
@@ -697,30 +382,10 @@ def _finish(result, qtype, target, flags, progress):
 
     response["progress"] = progress.lines
     response["summary"] = _spyglass_summary(qtype, target, result)
-    _attach_facts(response, qtype, target)
+    artifacts.attach_facts(response, qtype, target)
     return response
 
 
-def _attach_facts(response, qtype, target):
-    """Derive the normalized facts block onto a finished response.
-
-    Called last so provenance sees the final summary/progress/artifacts.
-    An errored response carries no normalized block (``normalize``
-    returns None) — absence, not null filler, is "nothing was known". A
-    failure *in the derived layer* keeps the raw payload intact and says
-    so in ``facts_error``, the same contract exports use for
-    ``artifact_error``.
-    """
-    if not isinstance(response, dict):
-        return
-    try:
-        from spyglass_pro import facts as facts_mod
-        block = facts_mod.normalize(response, qtype, target)
-    except Exception as exc:
-        response["facts_error"] = _safe_error(exc)
-        return
-    if block is not None:
-        response["normalized"] = block
 
 
 def _count_platforms(result):
@@ -774,144 +439,14 @@ def _spyglass_summary(qtype, target, result):
 
 _INVESTIGATE_CORE_KEYS = ("email", "username", "phone", "website")
 
-# One investigation, a handful of legs: enough to merge a person across the
-# platforms they actually use, small enough that a pasted payload cannot turn
-# into an hour of scraping.
-_MAX_SOCIAL_LEGS = 6
-# A run with no email/username/phone/website is allowed, but not on one leg:
-# a single account described alone is a profile lookup wearing the word
-# investigation. From two legs up the accounts can be cross-referenced.
-_MIN_SOCIAL_ONLY_LEGS = 2
 
 
-def _social_legs_payload(payload) -> tuple[list[dict], list[str]]:
-    """The payload's social legs, validated, plus one note per rejection.
-
-    A leg is ``{platform, handle}`` or ``{platform, target_id}``. Platform
-    names are resolved through the registry and handles checked against the
-    tracker's own rule, so nothing unvetted reaches an adapter.
-    """
-    from spyglass_pro.social import registry
-
-    raw = payload.get("social")
-    if isinstance(raw, dict):
-        raw = [raw]
-    specs: list[dict] = []
-    rejected: list[str] = []
-    seen: set[tuple[str, str]] = set()
-    # The list is caller-supplied, so it is bounded before it is walked: a
-    # 100k-entry body would otherwise be parsed and validated in full to
-    # produce the same six legs.
-    for item in (raw if isinstance(raw, list) else [])[:_MAX_SOCIAL_LEGS * 8]:
-        if not isinstance(item, dict):
-            continue
-        platform = str(item.get("platform") or "").strip().lower()
-        handle = str(item.get("handle") or "").strip().lstrip("@")
-        target_id = str(item.get("target_id") or "").strip()
-        if not platform:
-            continue
-        if registry.get(platform) is None:
-            rejected.append(f"social: unknown platform {platform!r} — leg skipped")
-            continue
-        if target_id:
-            key = (platform, f"id:{target_id}")
-            if key not in seen:
-                seen.add(key)
-                specs.append({"platform": platform, "target_id": target_id})
-            continue
-        if not handle or len(handle) > 255 or any(c.isspace() for c in handle):
-            rejected.append(f"social: {platform} handle {handle!r} is not valid — leg skipped")
-            continue
-        key = (platform, handle.lower())
-        if key not in seen:
-            seen.add(key)
-            specs.append({"platform": platform, "handle": handle})
-        if len(specs) >= _MAX_SOCIAL_LEGS:
-            rejected.append(
-                f"social: at most {_MAX_SOCIAL_LEGS} legs run per investigation "
-                "— the rest were skipped")
-            break
-    return specs[:_MAX_SOCIAL_LEGS], rejected
-
-
-def _social_target_label(legs) -> str:
-    """The case title for a run that had no anchor: the handles it covered.
-
-    A leg that failed contributes its platform and nothing else — naming a
-    handle it never read would put words in the snapshot's mouth.
-    """
-    parts: list[str] = []
-    for leg in legs or ():
-        if not isinstance(leg, dict):
-            continue
-        handle = str(leg.get("handle") or "").strip().lstrip("@")
-        platform = str(leg.get("platform") or "").strip()
-        if handle and platform:
-            parts.append(f"@{handle} ({platform})")
-        elif handle:
-            parts.append(f"@{handle}")
-        elif platform:
-            parts.append(f"{platform} (not read)")
-    return ", ".join(parts)
-
-
-def _run_social_legs(payload, progress, specs=None, rejected=None) -> list[dict]:
-    """Run each validated social leg, one result per leg.
-
-    A failed leg keeps its place in the list with an ``error`` rather than
-    vanishing: the person model reports the wall instead of reading silence
-    as "no profile". ``specs``/``rejected`` let the caller parse the payload
-    once, so the anchor gate and the run agree on what was asked for.
-    """
-    from spyglass_pro.social import tracking
-
-    if specs is None:
-        specs, rejected = _social_legs_payload(payload)
-    for note in rejected or ():
-        progress.add(note)
-    legs: list[dict] = []
-    for spec in specs:
-        platform = spec["platform"]
-        if spec.get("target_id"):
-            try:
-                target_id = int(spec["target_id"])
-            except (TypeError, ValueError):
-                legs.append({"platform": platform,
-                             "error": f"target_id {spec['target_id']!r} is not a number"})
-                continue
-            try:
-                target = tracking.get_target(target_id)
-                stored = tracking.latest_snapshot(target_id) if target else None
-            except Exception as exc:
-                legs.append({"platform": platform, "error": _safe_error(exc)})
-                continue
-            if not target:
-                legs.append({"platform": platform,
-                             "error": f"tracked target {target_id} not found"})
-                continue
-            if not stored:
-                legs.append({"platform": target.get("platform") or platform,
-                             "handle": target.get("handle") or "",
-                             "found": False,
-                             "notes": ["no stored snapshot yet — run the social "
-                                       "check for this target first"]})
-                continue
-            leg = dict(stored)
-            leg["platform"] = leg.get("platform") or target.get("platform") or platform
-            leg["handle"] = leg.get("handle") or target.get("handle") or ""
-            leg["source"] = "snapshot"
-            legs.append(leg)
-            progress.add(f"{platform}: using the stored snapshot for "
-                         f"{leg['handle']} (no live request)")
-            continue
-        legs.append(run_social(platform, spec["handle"], {}, progress=progress))
-    return legs
 
 
 def run_investigate(payload):
     """Correlated multi-input investigation, with optional social legs."""
     payload = payload or {}
-    progress = Progress()
+    progress = jobs.Progress()
 
     try:
         from spyglass_osint import investigation
@@ -926,12 +461,12 @@ def run_investigate(payload):
     # social legs. Without one the person block would be a single account
     # asserted to be somebody, so legs alone are allowed from two up: two
     # accounts can at least be cross-referenced against each other.
-    specs, rejected = _social_legs_payload(payload)
-    if not inputs and len(specs) < _MIN_SOCIAL_ONLY_LEGS:
+    specs, rejected = social_ops.leg_payload(payload)
+    if not inputs and len(specs) < social_ops.MIN_SOCIAL_ONLY_LEGS:
         detail = (" " + " ".join(rejected)) if rejected else ""
         return {"error": (
             "provide at least one email, username, phone or website — or "
-            f"{_MIN_SOCIAL_ONLY_LEGS} social legs, because one account on "
+            f"{social_ops.MIN_SOCIAL_ONLY_LEGS} social legs, because one account on "
             "its own has nothing to corroborate it" + detail)}
     # Same normalisation as the single website module, so `example.com` and
     # `https://example.com/page` are one case and one identity context.
@@ -960,11 +495,11 @@ def run_investigate(payload):
     # making a request — the caller asked about a target it already tracks.
     # The removed IP/Lens engines never reach this path: `ip` is not an
     # investigation input.
-    legs = _run_social_legs(payload, progress, specs=specs, rejected=rejected)
+    legs = social_ops.run_legs(payload, progress, specs=specs, rejected=rejected)
     if legs:
         result["social"] = legs
     # A run with no anchor still needs a name: the handles it was about.
-    target = ", ".join(inputs.values()) or _social_target_label(legs)
+    target = ", ".join(inputs.values()) or social_ops.target_label(legs)
 
     # Person resolution is derived, not collected: the raw legs and the
     # correlation list stay the source of truth, and a bug here must not
@@ -986,11 +521,11 @@ def run_investigate(payload):
             from spyglass_osint import export, store
             from spyglass_osint import report as report_mod
             if payload.get("json"):
-                _add_artifact(result, export.json_output(result, target, "investigation"), "json")
+                artifacts.add_artifact(result, export.json_output(result, target, "investigation"), "json")
             if payload.get("csv"):
-                _add_artifact(result, export.csv_output(result, target, "investigation"), "csv")
+                artifacts.add_artifact(result, export.csv_output(result, target, "investigation"), "csv")
             if payload.get("report"):
-                _add_artifact(result, report_mod.write_report(result, "investigation", target),
+                artifacts.add_artifact(result, report_mod.write_report(result, "investigation", target),
                               "report")
             if payload.get("store"):
                 run_id = store.store_result(result, "investigation", target)
@@ -999,7 +534,7 @@ def run_investigate(payload):
         except Exception as exc:
             result["artifact_error"] = _safe_error(exc)
 
-    _attach_facts(result, "investigation", target)
+    artifacts.attach_facts(result, "investigation", target)
     return result
 
 
@@ -1039,147 +574,5 @@ def _investigate_summary(inputs, result, target=""):
     named = target or ", ".join(inputs.values())
     base = ("Investigation complete for " + named) if named else "Investigation complete"
     return f"{base} — {detail}" if detail else base
-
-
-# ─── Multi-platform social (spyglass_pro.social) ─────────────
-
-def social_platforms():
-    """Platforms the social harness can collect, for the UI."""
-    try:
-        from spyglass_pro.social import registry
-        return registry.describe()
-    except Exception as exc:
-        return {"error": _safe_error(exc)}
-
-
-def run_social(platform, handle, payload, progress=None):
-    """Collect one profile through the shared social harness.
-
-    The harness owns the browser session and its serialization lock, so this
-    is only option marshalling and artifact writing.
-    """
-    payload = payload or {}
-    platform = (platform or "").strip().lower()
-    handle = (handle or "").strip().lstrip("@")
-    own_progress = progress is None
-    progress = progress if progress is not None else Progress()
-
-    try:
-        from spyglass_pro.social import harness, registry
-        from spyglass_pro.social import report as social_report
-    except ImportError as exc:
-        return {"error": f"social harness unavailable: {_safe_error(exc)}"}
-
-    if registry.get(platform) is None:
-        return {"error": f"unknown platform: {platform}"}
-    if not handle:
-        return {"error": "handle required"}
-    # Handles ride into API URLs and directory names — same ceiling as
-    # every other target so a megabyte handle cannot do either.
-    if len(handle) > MAX_TARGET_LEN:
-        return {"error": f"handle is too long ({len(handle)} characters, "
-                         f"maximum {MAX_TARGET_LEN})"}
-
-    options = {
-        "headless": bool(payload.get("headless")),
-        "deep": bool(payload.get("deep")),
-        "media": bool(payload.get("media")),
-        "proxy_url": _env_proxy(),
-    }
-    if payload.get("burner_enabled"):
-        options["burner_username"] = (payload.get("burner_username") or "").strip()
-        options["burner_password"] = payload.get("burner_password") or ""
-
-    progress.add(f"starting {platform} collection for @{handle}")
-    result = harness.collect(platform, handle, options, progress=progress)
-
-    progress.add(social_report.summary(result))
-    response = dict(result)
-    response["progress"] = progress.lines if own_progress else []
-    response["summary"] = social_report.summary(result)
-
-    if not result.get("error"):
-        try:
-            from instacloak.session import safe_dir_name
-            base = f"{platform}_{safe_dir_name(handle)}"
-            if payload.get("report"):
-                _add_artifact(response, social_report.write(
-                    result, "output", f"{base}.md"), "report")
-            if payload.get("json"):
-                from spyglass_osint import export as sg_export
-                _add_artifact(response, sg_export.json_output(
-                    result, handle, f"social_{platform}"), "json")
-            # Stored as social_<platform> so one handle on two platforms
-            # lands in two timelines and never diffs against itself.
-            if payload.get("store"):
-                from spyglass_osint import store as sg_store
-                run_id = sg_store.store_result(
-                    result, f"social_{platform}", handle)
-                if run_id:
-                    response["stored_run_id"] = run_id
-        except Exception as exc:
-            response["artifact_error"] = _safe_error(exc)
-    _attach_facts(response, "social", handle)
-    return response
-
-
-def check_social_target(target_id, payload=None, progress=None):
-    """One CHECK AGAIN pass against a tracked target: collect → diff → record.
-
-    The target flow replaces the old ad-hoc ``/api/social/run``: a check
-    always belongs to a tracked (platform, handle), so the first
-    successful run pins the baseline (the diff refuses with "this run is
-    the baseline"), every later run reports what changed since the last
-    *successful* check, and a failed run updates bookkeeping only —
-    ``social.tracking`` never lets a blip write a snapshot or move the
-    baseline.
-
-    Returns the normalized payload plus:
-
-    * ``target``  — the updated target row (checks, baseline, status);
-    * ``diff``    — ``social.diff``'s verdict, refusal included;
-    * ``first``   — whether no baseline existed before this check.
-    """
-    payload = payload or {}
-    own_progress = progress is None
-    progress = progress if progress is not None else Progress()
-
-    from spyglass_pro.social import tracking
-    from spyglass_pro.social.diff import diff as diff_payloads
-
-    target = tracking.get_target(target_id)
-    if target is None:
-        return {"error": f"unknown target #{target_id}"}
-    platform, handle = target["platform"], target["handle"]
-
-    progress.add(f"checking {platform} @{handle} "
-                 f"(target #{target_id}, {target['checks']} check(s) so far)")
-    # Read the previous snapshot BEFORE collecting, so the diff is against
-    # the state the operator last saw, not against this run's own write.
-    previous = tracking.latest_snapshot(target_id)
-
-    result = run_social(platform, handle, payload, progress=progress)
-    failed = bool(result.get("error")) or not result.get("found")
-
-    if failed:
-        reason = result.get("error") or (
-            f"no {platform} profile found for @{handle}")
-        updated = tracking.record_check(target_id, None, status="error", error=reason)
-        comparison = {"ok": False, "changed": False,
-                      "error": f"check failed: {reason}"[:300]}
-    else:
-        status = "partial" if result.get("partial") else "ok"
-        updated = tracking.record_check(target_id, result, status=status)
-        # previous=None refuses with the baseline wording — correct: this
-        # run just became the baseline.
-        comparison = diff_payloads(previous, result)
-
-    response = dict(result)
-    response["target"] = updated
-    response["diff"] = comparison
-    response["first"] = previous is None
-    if own_progress:
-        response["progress"] = progress.lines
-    return response
 
 

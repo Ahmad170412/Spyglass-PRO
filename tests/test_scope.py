@@ -50,6 +50,29 @@ class VocabularyTest(unittest.TestCase):
         self.assertEqual(set(scope.WEBSITE_LIGHT),
                          {"registrant", "whois", "dns", "ct"})
 
+    def test_dispatch_sections_are_not_re_exported(self):
+        """Job and social dispatch moved out of ``runner`` on purpose.
+
+        A re-export would keep every import working while turning each
+        ``mock.patch.object(runner, ...)`` in the suite into a no-op: the
+        test patches a name nothing calls and stays green. Absence is what
+        makes a stale patch target fail loudly instead.
+        """
+        from spyglass_pro import jobs, social_ops
+
+        for name in ("run_social", "check_social_target", "leg_payload",
+                     "run_legs", "target_label", "MAX_SOCIAL_LEGS",
+                     "MIN_SOCIAL_ONLY_LEGS", "social_platforms"):
+            self.assertFalse(hasattr(runner, name),
+                             f"runner.{name} — patch spyglass_pro.social_ops instead")
+            self.assertTrue(hasattr(social_ops, name), f"social_ops.{name} is missing")
+        for name in ("submit_job", "get_job", "run_job", "Progress",
+                     "MAX_QUEUE", "JOB_TIMEOUT", "_PENDING", "REJECTED_KEY",
+                     "JOB_POOL", "SOCIAL_POOL", "env_number"):
+            self.assertFalse(hasattr(runner, name),
+                             f"runner.{name} — patch spyglass_pro.jobs instead")
+            self.assertTrue(hasattr(jobs, name), f"jobs.{name} is missing")
+
 
 class RemovedCodeTest(unittest.TestCase):
     """The buried IP/web OSINT code is gone from the tree, not just unrouted."""

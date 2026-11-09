@@ -12,7 +12,7 @@ from unittest import mock
 
 import helpers  # noqa: F401  — puts spyglass_pro/modules on sys.path
 
-from spyglass_pro import facts, runner
+from spyglass_pro import facts, jobs, runner
 
 
 def _fact(block, key):
@@ -198,13 +198,13 @@ class RunnerAttachmentTest(unittest.TestCase):
         response = runner._finish(
             {"both": [], "holehe_only": [], "user_scanner_only": [],
              "blackbird_only": [], "breach": {"found": 0}},
-            "email", "a@x.com", {}, runner.Progress())
+            "email", "a@x.com", {}, jobs.Progress())
         self.assertEqual(response["normalized"]["schema"], facts.SCHEMA)
         self.assertIn("summary", response["normalized"]["provenance"])
 
     def test_finish_error_has_no_normalized_block(self):
         response = runner._finish({"error": "engine blew up"}, "email",
-                                  "a@x.com", {}, runner.Progress())
+                                  "a@x.com", {}, jobs.Progress())
         self.assertNotIn("normalized", response)
         self.assertEqual(response["error"], "engine blew up")
 
@@ -213,7 +213,7 @@ class RunnerAttachmentTest(unittest.TestCase):
         with mock.patch.object(facts, "normalize",
                                side_effect=ValueError("bad shape")):
             response = runner._finish({"both": []}, "email", "a@x.com", {},
-                                      runner.Progress())
+                                      jobs.Progress())
         self.assertNotIn("normalized", response)
         self.assertIn("facts_error", response)
         self.assertNotIn("\n", response["facts_error"])

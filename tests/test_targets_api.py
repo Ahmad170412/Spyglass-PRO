@@ -23,7 +23,7 @@ from unittest import mock
 import helpers  # noqa: F401  — puts the repo root and modules/ on sys.path
 
 import spyglass_pro.app as app_module
-import spyglass_pro.runner as runner
+from spyglass_pro import jobs, social_ops
 from spyglass_pro.app import app
 from spyglass_pro.social import tracking
 
@@ -216,7 +216,7 @@ class TargetsRouteTest(IsolatedHomeTest):
         self.assertEqual(resp.status_code, 404)
 
     def test_check_unknown_target_is_404_without_touching_the_pool(self):
-        with mock.patch.object(runner, "check_social_target") as check:
+        with mock.patch.object(social_ops, "check_social_target") as check:
             resp = self.client.post("/api/social/targets/7/check", json={})
         self.assertEqual(resp.status_code, 404)
         check.assert_not_called()
@@ -226,7 +226,7 @@ class TargetsRouteTest(IsolatedHomeTest):
                                  json={"platform": "bluesky",
                                        "handle": "dawn"}).get_json()
         fake = {"target": added, "diff": {"ok": True}, "first": True}
-        with mock.patch.object(runner, "check_social_target",
+        with mock.patch.object(social_ops, "check_social_target",
                                return_value=dict(fake)) as check:
             resp = self.client.post(f"/api/social/targets/{added['id']}/check",
                                     json={"deep": False})
@@ -236,12 +236,12 @@ class TargetsRouteTest(IsolatedHomeTest):
         self.assertEqual(check.call_args[0][0], added["id"])
         self.assertEqual(check.call_args[0][1], {"deep": False})
 
-        with mock.patch.object(runner, "submit_job",
+        with mock.patch.object(jobs, "submit_job",
                                return_value={"job_id": "j1", "status": "running"}) as submit:
             resp = self.client.post(f"/api/social/targets/{added['id']}/check?async=1")
         self.assertEqual(resp.status_code, 202)
         self.assertEqual(resp.get_json()["job_id"], "j1")
-        self.assertEqual(submit.call_args[0][0], runner.check_social_target)
+        self.assertEqual(submit.call_args[0][0], social_ops.check_social_target)
         self.assertEqual(submit.call_args[0][1], added["id"])
 
 
@@ -253,9 +253,9 @@ class CheckRunnerTest(IsolatedHomeTest):
 
     def test_first_success_pins_the_baseline(self):
         target = self._add()
-        with mock.patch.object(runner, "run_social",
+        with mock.patch.object(social_ops, "run_social",
                                return_value=_payload()) as run:
-            out = runner.check_social_target(target["id"])
+            out = social_ops.check_social_target(target["id"])
         self.assertEqual(run.call_args[0][:2], ("bluesky", "dawn.example.bsky.social"))
         self.assertTrue(out["first"])
         self.assertFalse(out["diff"]["ok"])              # refusal, not a fake empty diff
@@ -267,11 +267,11 @@ class CheckRunnerTest(IsolatedHomeTest):
 
     def test_second_success_diffs_against_the_previous_check(self):
         target = self._add()
-        with mock.patch.object(runner, "run_social", return_value=_payload(followers=100)):
-            runner.check_social_target(target["id"])
-        with mock.patch.object(runner, "run_social",
+        with mock.patch.object(social_ops, "run_social", return_value=_payload(followers=100)):
+            social_ops.check_social_target(target["id"])
+        with mock.patch.object(social_ops, "run_social",
                                return_value=_payload(n=2, followers=140)):
-            out = runner.check_social_target(target["id"])
+            out = social_ops.check_social_target(target["id"])
         self.assertFalse(out["first"])
         diff = out["diff"]
         self.assertTrue(diff["ok"])
@@ -284,12 +284,12 @@ class CheckRunnerTest(IsolatedHomeTest):
 
     def test_failed_check_records_bookkeeping_only(self):
         target = self._add()
-        with mock.patch.object(runner, "run_social", return_value=_payload(followers=100)):
-            runner.check_social_target(target["id"])
+        with mock.patch.object(social_ops, "run_social", return_value=_payload(followers=100)):
+            social_ops.check_social_target(target["id"])
         with mock.patch.object(
-                runner, "run_social",
+                social_ops, "run_social",
                 return_value={"error": "mastodon instance timed out — retry later"}):
-            out = runner.check_social_target(target["id"])
+            out = social_ops.check_social_target(target["id"])
         self.assertFalse(out["diff"]["ok"])
         self.assertIn("check failed", out["diff"]["error"])
         stored = tracking.get_target(target["id"])
@@ -300,15 +300,15 @@ class CheckRunnerTest(IsolatedHomeTest):
 
     def test_unfound_profile_counts_as_failure(self):
         target = self._add()
-        with mock.patch.object(runner, "run_social",
+        with mock.patch.object(social_ops, "run_social",
                                return_value={"found": False, "notes": []}):
-            out = runner.check_social_target(target["id"])
+            out = social_ops.check_social_target(target["id"])
         self.assertFalse(out["diff"]["ok"])
         self.assertIn("no bluesky profile found", out["diff"]["error"])
         self.assertEqual(tracking.get_target(target["id"])["checks"], 0)
 
     def test_unknown_target_is_an_error_dict(self):
-        out = runner.check_social_target(4242)
+        out = social_ops.check_social_target(4242)
         self.assertIn("unknown target #4242", out["error"])
 
 

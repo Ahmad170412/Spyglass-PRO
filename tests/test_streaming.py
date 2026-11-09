@@ -17,7 +17,7 @@ from unittest import mock
 import helpers  # noqa: F401  — puts spyglass_pro/modules on sys.path
 
 import spyglass_pro.app as app_module
-from spyglass_pro import runner
+from spyglass_pro import jobs
 from spyglass_pro.app import app
 
 
@@ -81,24 +81,24 @@ class LiveProgressTest(unittest.TestCase):
         gate = threading.Event()
 
         def job():
-            progress = runner.Progress()
+            progress = jobs.Progress()
             progress.add("leg one dispatched")
             gate.wait(timeout=10)
             progress.add("leg two dispatched")
             return {"ok": True, "progress": progress.lines}
 
-        job_id = runner.submit_job(job)["job_id"]
+        job_id = jobs.submit_job(job)["job_id"]
         try:
             self.assertTrue(_wait_for(
-                lambda: runner.get_job(job_id).get("progress") == [
+                lambda: jobs.get_job(job_id).get("progress") == [
                     "leg one dispatched"]),
                 "first progress line never reached the job record")
-            self.assertEqual(runner.get_job(job_id)["status"], "running")
+            self.assertEqual(jobs.get_job(job_id)["status"], "running")
         finally:
             gate.set()
         self.assertTrue(_wait_for(
-            lambda: runner.get_job(job_id).get("status") == "done"))
-        job = runner.get_job(job_id)
+            lambda: jobs.get_job(job_id).get("status") == "done"))
+        job = jobs.get_job(job_id)
         self.assertEqual(job["progress"],
                          ["leg one dispatched", "leg two dispatched"])
         self.assertEqual(job["result"], {
@@ -112,26 +112,26 @@ class LiveProgressTest(unittest.TestCase):
         gate = threading.Event()
 
         def job():
-            progress = runner.Progress()
+            progress = jobs.Progress()
             progress.add("one")
             gate.wait(timeout=10)
             progress.add("two")
             return {"ok": True}
 
-        job_id = runner.submit_job(job)["job_id"]
+        job_id = jobs.submit_job(job)["job_id"]
         try:
             self.assertTrue(_wait_for(
-                lambda: runner.get_job(job_id).get("progress") == ["one"]))
-            snapshot = runner.get_job(job_id)
+                lambda: jobs.get_job(job_id).get("progress") == ["one"]))
+            snapshot = jobs.get_job(job_id)
             snapshot["progress"].append("injected")
-            self.assertEqual(runner.get_job(job_id)["progress"], ["one"])
+            self.assertEqual(jobs.get_job(job_id)["progress"], ["one"])
         finally:
             gate.set()
         self.assertTrue(_wait_for(
-            lambda: runner.get_job(job_id).get("status") == "done"))
+            lambda: jobs.get_job(job_id).get("status") == "done"))
 
     def test_wait_progress_reports_unknown_jobs(self):
-        self.assertFalse(runner.wait_progress("no-such-job", timeout=0.05))
+        self.assertFalse(jobs.wait_progress("no-such-job", timeout=0.05))
 
 
 class StreamEndpointTest(unittest.TestCase):
@@ -142,13 +142,13 @@ class StreamEndpointTest(unittest.TestCase):
     def _finished_job(lines=("alpha", "beta")):
         """A job that has pushed its lines and completed."""
         def job():
-            progress = runner.Progress()
+            progress = jobs.Progress()
             for line in lines:
                 progress.add(line)
             return {"ok": True}
 
-        job_id = runner.submit_job(job)["job_id"]
-        assert _wait_for(lambda: runner.get_job(job_id).get("status") == "done")
+        job_id = jobs.submit_job(job)["job_id"]
+        assert _wait_for(lambda: jobs.get_job(job_id).get("status") == "done")
         return job_id
 
     def test_replay_then_done_for_a_finished_job(self):
@@ -170,13 +170,13 @@ class StreamEndpointTest(unittest.TestCase):
         gate = threading.Event()
 
         def job():
-            progress = runner.Progress()
+            progress = jobs.Progress()
             progress.add("first line")
             gate.wait(timeout=10)
             progress.add("second line")
             return {"ok": True, "summary": "all legs finished"}
 
-        job_id = runner.submit_job(job)["job_id"]
+        job_id = jobs.submit_job(job)["job_id"]
         # Open the gate only after the stream request is under way, so
         # the second line is genuinely pushed mid-stream.
         threading.Timer(0.3, gate.set).start()

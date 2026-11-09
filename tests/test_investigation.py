@@ -9,6 +9,8 @@ from unittest import mock
 
 from helpers import imp
 
+from spyglass_pro import runner, social_ops
+
 inv = imp("investigation")
 
 
@@ -192,7 +194,6 @@ class RunnerInputTest(unittest.TestCase):
     ``runner.run_investigate``'s own input normalisation."""
 
     def test_blank_core_inputs_are_dropped(self):
-        from spyglass_pro import runner
         with mock.patch.object(inv, "investigate",
                                return_value={"entities": {}, "correlations": []}) as m:
             runner.run_investigate({"email": "a@x.com", "username": "  "})
@@ -210,7 +211,7 @@ class RunnerInputTest(unittest.TestCase):
         account asserted to be somebody."""
         from spyglass_pro import runner
         with mock.patch.object(inv, "investigate") as engine, \
-             mock.patch.object(runner, "run_social") as social:
+             mock.patch.object(social_ops, "run_social") as social:
             r = runner.run_investigate({
                 "social": [{"platform": "x", "handle": "analyst"}]})
         self.assertIn("error", r)
@@ -223,7 +224,7 @@ class RunnerInputTest(unittest.TestCase):
         with mock.patch.object(inv, "investigate",
                                return_value={"entities": {}, "correlations": []}), \
              mock.patch.object(
-                runner, "run_social",
+                social_ops, "run_social",
                 side_effect=lambda p, h, o, **k: {"platform": p, "handle": h,
                                                   "found": True,
                                                   "display_name": h.title()}) as social:
@@ -246,14 +247,13 @@ class RunnerInputTest(unittest.TestCase):
         """The dashboard used to hardcode six. It now reads the number off
         /api/status, so the published cap must be the cap the payload walk
         actually applies — otherwise one of them silently drifts."""
-        from spyglass_pro import runner
         from spyglass_pro.app import app
         data = app.test_client().get("/api/status").get_json()
-        self.assertEqual(data["max_social_legs"], runner._MAX_SOCIAL_LEGS)
+        self.assertEqual(data["max_social_legs"], social_ops.MAX_SOCIAL_LEGS)
         legs = [{"platform": "x", "handle": f"user{i}"}
-                for i in range(runner._MAX_SOCIAL_LEGS + 1)]
-        specs, rejected = runner._social_legs_payload({"social": legs})
-        self.assertEqual(len(specs), runner._MAX_SOCIAL_LEGS)
+                for i in range(social_ops.MAX_SOCIAL_LEGS + 1)]
+        specs, rejected = social_ops.leg_payload({"social": legs})
+        self.assertEqual(len(specs), social_ops.MAX_SOCIAL_LEGS)
         self.assertTrue(any("at most" in note for note in rejected),
                         "dropping the extra leg must be stated, not silent")
 
@@ -271,7 +271,7 @@ class RunnerInputTest(unittest.TestCase):
         self.assertFalse(hasattr(runner, "run_lens"))
         with mock.patch.object(inv, "investigate",
                                return_value={"entities": {}, "correlations": []}), \
-             mock.patch.object(runner, "run_social",
+             mock.patch.object(social_ops, "run_social",
                                side_effect=lambda p, h, o, **k: {"platform": p,
                                                                  "handle": h}) as social:
             r = runner.run_investigate({
@@ -287,7 +287,7 @@ class RunnerInputTest(unittest.TestCase):
         from spyglass_pro import runner
         with mock.patch.object(inv, "investigate",
                                return_value={"entities": {}, "correlations": []}), \
-             mock.patch.object(runner, "run_social") as social:
+             mock.patch.object(social_ops, "run_social") as social:
             r = runner.run_investigate({
                 "email": "a@x.com",
                 "social": [{"platform": "myspace", "handle": "a"},
@@ -300,7 +300,7 @@ class RunnerInputTest(unittest.TestCase):
         from spyglass_pro import runner
         with mock.patch.object(inv, "investigate",
                                return_value={"entities": {}, "correlations": []}), \
-             mock.patch.object(runner, "run_social",
+             mock.patch.object(social_ops, "run_social",
                                return_value={"platform": "x", "error": "429"}):
             r = runner.run_investigate({"email": "a@x.com",
                                         "social": [{"platform": "x", "handle": "a"}]})
@@ -317,7 +317,7 @@ class RunnerInputTest(unittest.TestCase):
                         return_value={"platform": "bluesky", "handle": "a.bsky.social"}), \
              mock.patch("spyglass_pro.social.tracking.latest_snapshot",
                         return_value=stored) as snapshot, \
-             mock.patch.object(runner, "run_social") as social:
+             mock.patch.object(social_ops, "run_social") as social:
             r = runner.run_investigate({"email": "a@x.com",
                                         "social": [{"platform": "bluesky", "target_id": 7}]})
         social.assert_not_called()

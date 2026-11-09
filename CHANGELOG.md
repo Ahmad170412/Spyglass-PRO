@@ -24,10 +24,16 @@ may not disagree (a pinning test fails if they do).
   queries moved to `case_store.py`; the one-line error formatter to
   `errors.py` so the store does not import the runner that imports it.
   `runner` re-exports the five names the routes call, so no call site moved.
-  The job and social sections stay until their patch sites are migrated —
-  the suite mocks `runner.run_social`, `submit_job` and the queue counters
-  directly, and moving those first would leave tests green while patching a
-  name nothing calls.
+- **And job and social dispatch.** The pools, queue cap, job timeout, async
+  job registry and `Progress` sink went to `jobs.py`; profile collection,
+  the leg payload, the leg runner and CHECK AGAIN went to `social_ops.py`;
+  artifacts, the proxy env and the facts attachment to `artifacts.py`. All
+  three modules are reached directly — there is **no** re-export through
+  `runner`, because a re-export keeps imports working while turning every
+  `mock.patch.object(runner, ...)` in the suite into a no-op. The patch
+  sites moved first, a test now fails if any moved name reappears on
+  `runner`, and `runner.py` is 1,359 → 578 lines of engine dispatch and
+  target validation.
 - **The suite follows the files.** `node --check` runs on every dashboard
   script, the script order is read from `index.html` rather than repeated in
   the tests, and a check fails if any global is declared in two files or if
@@ -226,7 +232,7 @@ every remote value, and the absence of `eval`, `new Function`,
 
 Verified live against `@jack`: profile, 40 posts, ISO join date, the
 bio t.co/expansion duplicate collapsed to one link, both lists walled.
-`tests/run_tests.py` — **803 checks, 0 failed** (was 718); `ruff` and `mypy`
+`tests/run_tests.py` — **804 checks, 0 failed** (was 718); `ruff` and `mypy`
 clean.
 
 ## 1.6.2 — 2026-11-08
