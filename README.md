@@ -548,7 +548,7 @@ of the run.
 .venv/bin/python tests/run_tests.py
 ```
 
-tests/                     804 offline checks (run_tests.py)
+**804 offline checks** — the vendored engines' own suites plus the merge layer
 (API surface, auth gate, request-origin gate, proxy validation and masking,
 job pool, target validation, the exposure boundary, identity resolution, the
 vault, entity encryption, case queries, cross-platform filename and decoding

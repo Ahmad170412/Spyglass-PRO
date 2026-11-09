@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import pathlib
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -710,6 +711,86 @@ class ListCasesTest(unittest.TestCase):
         store.store_result({"ip": "1.1.1.1"}, "ip", "example.com")
         for case in runner.list_cases():
             self.assertEqual(sorted(case), ["id", "qtype", "run_at", "target"])
+
+
+class LegacyLensCaseTest(unittest.TestCase):
+    """The surviving Lens store still lists and deletes its own rows.
+
+    Lens-Extender's engine was deleted, so nothing here can write a case —
+    but a database left by an older build must still appear in the Cases
+    panel and still be deletable. The rows are inserted with SQL because
+    the store's writer went with the engine; that is exactly the shape an
+    older build left behind.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._env = mock.patch.dict(
+            os.environ, {"SPYGLASS_HOME": self._tmp.name})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        import lens_extender.store as le_store
+        self._store = le_store
+        self._lens = mock.patch.multiple(
+            le_store,
+            STORE_DIR=pathlib.Path(self._tmp.name) / "lens",
+            STORE_FILE=pathlib.Path(self._tmp.name) / "lens" / "cases.db",
+        )
+        self._lens.start()
+        self.addCleanup(self._lens.stop)
+
+    def _insert(self, target, scan_type="passive", timestamp="2026-10-01T00:00:00"):
+        conn = self._store._get_conn()
+        try:
+            cur = conn.execute(
+                "INSERT INTO scans (target, scan_type, timestamp, data_json) "
+                "VALUES (?, ?, ?, ?)",
+                (target, scan_type, timestamp, "{}"),
+            )
+            conn.commit()
+            return cur.lastrowid
+        finally:
+            conn.close()
+
+    def test_a_legacy_run_lists_with_its_own_qtype(self):
+        run_id = self._insert("legacy.example.com")
+        cases = [c for c in runner.list_cases()
+                 if c["qtype"].startswith("lens_")]
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["id"], run_id)
+        self.assertEqual(cases[0]["target"], "legacy.example.com")
+        self.assertEqual(cases[0]["qtype"], "lens_passive")
+        self.assertEqual(sorted(cases[0]), ["id", "qtype", "run_at", "target"])
+
+    def test_a_legacy_run_is_ordered_by_its_timestamp(self):
+        self._insert("old.example.com", timestamp="2026-09-01T00:00:00")
+        self._insert("new.example.com", timestamp="2026-10-15T00:00:00")
+        targets = [c["target"] for c in runner.list_cases()
+                   if c["qtype"] == "lens_passive"]
+        self.assertEqual(targets, ["new.example.com", "old.example.com"])
+
+    def test_delete_removes_only_the_named_lens_row(self):
+        keep = self._insert("keep.example.com")
+        drop = self._insert("drop.example.com")
+        result = runner.delete_case(drop, "lens_passive")
+        self.assertEqual(result.get("deleted"), drop)
+        remaining = [c["id"] for c in runner.list_cases()
+                     if c["qtype"].startswith("lens_")]
+        self.assertEqual(remaining, [keep])
+
+    def test_deleting_a_missing_lens_row_says_so(self):
+        self._insert("present.example.com")
+        result = runner.delete_case(999999, "lens_passive")
+        self.assertIn("no stored lens run", result.get("error", ""))
+
+    def test_a_broken_store_degrades_to_no_cases(self):
+        """A corrupt or unreadable legacy database must not take the Cases
+        panel down — the endpoint returns an empty list, not a 500."""
+        with mock.patch.object(self._store, "_get_conn",
+                               side_effect=sqlite3.DatabaseError("corrupt")):
+            self.assertEqual(runner._lens_cases(10), [])
+            self.assertEqual(runner.list_cases(), [])
 
 
 class SettingsSaveTest(unittest.TestCase):

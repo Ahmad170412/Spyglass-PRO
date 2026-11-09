@@ -239,6 +239,42 @@ class SocialLegTiersTest(unittest.TestCase):
     """Signed proofs are evidence; typed links are leads. They must not share
     a confidence, and any platform (not just Instagram) may feed the model."""
 
+    def test_every_registry_platform_has_a_host_rule(self):
+        """A platform key is not a domain: the fallback in ``_platform_host``
+        turns an unmapped platform into an account row whose "host" is just
+        its name. Every registry platform must be mapped or declared
+        federated, so adding an adapter forces the decision instead of
+        producing a row that reads like a host and is not one."""
+        from spyglass_pro.social import registry
+
+        for platform in registry.all_platforms():
+            self.assertTrue(
+                platform.key in identity._SOCIAL_DOMAINS
+                or platform.key in identity._FEDERATED_PLATFORMS,
+                f"{platform.key} has no domain and is not declared federated")
+
+    def test_a_federated_handle_names_its_own_instance(self):
+        """Two Mastodon accounts on two instances are two hosts — merging
+        them under the bare platform key would claim they share a server."""
+        social = [{"platform": "mastodon", "handle": "alice@mastodon.social",
+                   "found": True, "display_name": "Alice"},
+                  {"platform": "mastodon", "handle": "bob@fosstodon.org",
+                   "found": True, "display_name": "Bob"}]
+        person = identity.resolve({"username": "alice"},
+                                  _research_result(social=social))
+        hosts = sorted(account["platform"] for account in person["accounts"]
+                       if account["platform"].endswith("social")
+                       or account["platform"].endswith("org"))
+        self.assertEqual(hosts, ["fosstodon.org", "mastodon.social"])
+
+    def test_a_bare_federated_handle_falls_back_to_the_platform(self):
+        """No URL and no instance cannot invent a host."""
+        social = {"platform": "mastodon", "handle": "alice", "found": True}
+        person = identity.resolve({"username": "alice"},
+                                  _research_result(social=social))
+        self.assertTrue(any(account["platform"] == "mastodon"
+                            for account in person["accounts"]))
+
     def test_proven_proof_is_high_and_named(self):
         social = {"platform": "keybase", "handle": "analyst", "found": True,
                   "proven_links": ["https://github.com/analyst"],

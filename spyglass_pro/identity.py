@@ -102,6 +102,15 @@ _SOCIAL_DOMAINS = {
     "x": "x.com",
 }
 
+# Federated platforms have no single domain to map to: a Mastodon handle is
+# ``user@instance``, and two accounts on two instances are two hosts. The key
+# is therefore never treated as a host for these — the instance is read from
+# the handle instead (and the profile URL wins when the adapter sent one).
+# Every other registry platform must appear in _SOCIAL_DOMAINS; a test fails
+# if one stops doing so, because the silent fallback below is a platform key
+# masquerading as a domain.
+_FEDERATED_PLATFORMS = frozenset({"mastodon"})
+
 _RANK = {"unconfirmed": 0, "possible": 1, "medium": 2, "high": 3}
 
 
@@ -208,6 +217,40 @@ def _url_host(value) -> str:
     except ValueError:
         return ""
     return (parsed.hostname or "").strip(".").lower()
+
+
+def _instance_host(handle) -> str:
+    """The instance in a federated ``user@instance`` handle, else empty.
+
+    Only a handle that actually names a host counts: the platform key is not
+    a domain, and returning it for a non-federated or malformed handle would
+    put a fabricated host in the person model. Two Mastodon accounts on two
+    instances stay two account rows, which is the truthful shape.
+    """
+    text = _clean(handle).lstrip("@")
+    if text.count("@") != 1:
+        return ""
+    _, _, host = text.partition("@")
+    host = host.strip().strip(".").lower()
+    if not host or "." not in host or any(c.isspace() for c in host):
+        return ""
+    return host
+
+
+def _platform_host(platform, leg) -> str:
+    """The host a leg's account lives on.
+
+    A profile URL is the only first-hand answer, so it wins. Federated
+    platforms have no single domain — their host comes from the handle's
+    instance, and when even that is missing the platform key is the last
+    resort (an account row named "mastodon" is visibly not a host).
+    """
+    host = _url_host(leg.get("url"))
+    if host:
+        return host
+    if platform in _FEDERATED_PLATFORMS:
+        return _instance_host(leg.get("handle")) or platform
+    return _SOCIAL_DOMAINS.get(platform, platform)
 
 
 def _platform(value) -> str:
@@ -477,10 +520,7 @@ def resolve(inputs, result=None) -> dict:
                 f"{leg_label}: social leg failed — {_clean(social.get('error'))}")
             continue
 
-        leg_platform = (
-            _url_host(social.get("url"))
-            or _SOCIAL_DOMAINS.get(leg_label, leg_label)
-        )
+        leg_platform = _platform_host(leg_label, social)
         leg_handle = _clean(social.get("handle")).lstrip("@")
         leg_found = bool(social.get("found")) or bool(social.get("url"))
         if leg_found:

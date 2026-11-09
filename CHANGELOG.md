@@ -198,7 +198,7 @@ every remote value, and the absence of `eval`, `new Function`,
 
 Verified live against `@jack`: profile, 40 posts, ISO join date, the
 bio t.co/expansion duplicate collapsed to one link, both lists walled.
-`tests/run_tests.py` — **780 checks, 0 failed** (was 718); `ruff` and `mypy`
+`tests/run_tests.py` — **793 checks, 0 failed** (was 718); `ruff` and `mypy`
 clean.
 
 ## 1.6.2 — 2026-11-08

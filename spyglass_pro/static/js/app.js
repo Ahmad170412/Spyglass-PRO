@@ -203,6 +203,9 @@ document.addEventListener('DOMContentLoaded', function () {
 
   /* ── Load status on startup ── */
   apiFetch('/api/status').then(function (r) { return r.json(); }).then(function (data) {
+    if (typeof data.max_social_legs === 'number' && data.max_social_legs > 0) {
+      SOCIAL_MAX_LEGS = data.max_social_legs;
+    }
     updateProxyUI(data.proxy || '');
     updateEngineTags(data);
     updateOverview(data);
@@ -576,6 +579,9 @@ function preflightHtml(qtype) {
 
 function refreshPreflight(resultsId, qtype) {
   apiFetch('/api/status').then(function (r) { return r.json(); }).then(function (data) {
+    if (typeof data.max_social_legs === 'number' && data.max_social_legs > 0) {
+      SOCIAL_MAX_LEGS = data.max_social_legs;
+    }
     updateProxyUI(data.proxy || '');
     updateEngineTags(data);
     var el = document.getElementById('preflight-' + resultsId);
@@ -1072,6 +1078,10 @@ var SOCIAL_META = {};
 /* Last registry answer, so a social leg added after the fetch resolves can be
    filled without asking the server again. */
 var SOCIAL_PLATFORMS = [];
+/* The server's own leg cap, from /api/status. 0 means "not told yet": the
+   client then adds rows and lets the server refuse, which is honest — a
+   hardcoded six here would drift from _MAX_SOCIAL_LEGS the day it changes. */
+var SOCIAL_MAX_LEGS = 0;
 /* Pre-registry display labels, for the moment between a click and the
    registry fetch resolving. Derived labels (capitalize(key)) read wrong
    for GitHub; this map only ever paints a name, never gates behaviour. */
@@ -1143,14 +1153,20 @@ function socialLegsPayload(rows) {
   return legs;
 }
 
-/* One more leg row. The server caps a run at six; the button says so instead
-   of appending a seventh row that would be silently dropped. */
+/* One more leg row. The server owns the cap (SOCIAL_MAX_LEGS, from
+   /api/status); the button says so instead of appending a row the server
+   would drop. With no cap known, nothing is blocked locally. */
+function legCapReached(count) {
+  return SOCIAL_MAX_LEGS > 0 && count >= SOCIAL_MAX_LEGS;
+}
+
 function addInvestigateLeg() {
   var host = document.getElementById('invLegs');
   if (!host) return;
   var blocks = host.querySelectorAll('.leg-block');
-  if (blocks.length >= 6) {
-    showToast('Six social legs is the limit for one investigation', 'error');
+  if (legCapReached(blocks.length)) {
+    showToast(SOCIAL_MAX_LEGS + ' social legs is the limit for one investigation',
+              'error');
     return;
   }
   var block = document.createElement('div');

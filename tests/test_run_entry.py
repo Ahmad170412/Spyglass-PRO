@@ -1,12 +1,17 @@
-"""The entry point's PATH engineering.
+"""The entry points' PATH engineering.
 
-``run.py`` exists so the server finds its CLI engines even when it is not
-started from an interactive login shell — a cron job, a launch agent, a
-Windows service. The candidate list below is the contract: every location
-an engine can be installed into must appear, per platform, or a module
-silently degrades to breach-only with nothing on the dashboard to explain
-why. The per-platform branches run under their own CI jobs, so the
-Windows branch here is exercised on the Windows runner, not just parsed.
+The server finds its CLI engines even when it is not started from an
+interactive login shell — a cron job, a launch agent, a Windows service.
+The candidate list below is the contract: every location an engine can be
+installed into must appear, per platform, or a module silently degrades to
+breach-only with nothing on the dashboard to explain why. The per-platform
+branches run under their own CI jobs, so the Windows branch here is
+exercised on the Windows runner, not just parsed.
+
+The list is shared: ``run.py``, the ``spyglass-pro`` console script and
+``python -m spyglass_pro`` all reach it through ``spyglass_pro.paths``, and
+``runner`` applies it on import — so there is one contract, not one per
+launcher (the console script used to skip ``run.py`` entirely).
 """
 
 import os
@@ -20,14 +25,13 @@ for _p in (str(_ROOT),):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-# Import for its helpers; importing run.py also enacts the PATH fix, which
-# is harmless here (it only adds existing dirs to os.environ["PATH"]).
 import run
+from spyglass_pro import paths
 
 
 class PathCandidatesTest(unittest.TestCase):
     def setUp(self):
-        self.candidates = [c for c in run._path_candidates() if c]
+        self.candidates = [c for c in paths.candidate_dirs() if c]
         self.home = os.path.expanduser("~")
 
     def _assert_any(self, substring, msg=""):
@@ -66,7 +70,7 @@ class PathCandidatesTest(unittest.TestCase):
         try:
             os.environ["PIPX_BIN_DIR"] = os.path.join("custom", "pipxbin")
             self.assertTrue(any("custom/pipxbin" in c.replace(os.sep, "/")
-                                for c in run._path_candidates()),
+                                for c in paths.candidate_dirs()),
                             "PIPX_BIN_DIR must override the default layout")
         finally:
             if saved is None:
@@ -79,6 +83,34 @@ class PathCandidatesTest(unittest.TestCase):
         has to be on PATH or `which('blackbird')` is always false."""
         expected = os.path.join(self.home, ".local", "bin", "blackbird")
         self.assertIn(expected, self.candidates)
+
+
+class SharedPathTest(unittest.TestCase):
+    """The list belongs to the package, not to one launcher.
+
+    ``spyglass-pro`` resolves to ``spyglass_pro.cli:main`` and
+    ``python -m spyglass_pro`` runs ``__main__``; neither touches
+    ``run.py``. Both reach the app through ``spyglass_pro.runner``, so that
+    import is where the fix has to land — a launcher-only copy is exactly
+    the bug this test exists to catch.
+    """
+
+    def test_runner_applies_the_shared_list_on_import(self):
+        from spyglass_pro import runner
+        from spyglass_pro.paths import augment_path
+
+        self.assertIs(runner.augment_path, augment_path,
+                      "runner must use the shared helper, not its own copy")
+        path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        for candidate in paths.candidate_dirs():
+            if candidate and os.path.isdir(candidate):
+                self.assertIn(candidate, path_parts,
+                              f"importing runner left {candidate} off PATH")
+
+    def test_launcher_and_package_share_one_function(self):
+        from spyglass_pro import paths
+
+        self.assertIs(run.augment_path, paths.augment_path)
 
 
 if __name__ == "__main__":

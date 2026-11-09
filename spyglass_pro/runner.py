@@ -35,13 +35,14 @@ import ipaddress
 import os
 import re
 import sys
-import sysconfig
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from urllib.parse import urlsplit
+
+from spyglass_pro.paths import augment_path
 
 # The engines use relative imports internally (except lens_extender,
 # whose surviving case store is imported as the absolute
@@ -51,16 +52,13 @@ if MODULES_DIR not in sys.path:
     sys.path.insert(0, MODULES_DIR)
 
 # The engines find their CLI tools with ``shutil.which`` *at import time*,
-# so anything pip-installed into this project's venv (holehe, sherlock,
-# maigret, ignorant, user-scanner) is invisible unless the venv's script
-# directory is on PATH. ``source .venv/bin/activate`` puts it there;
-# ``.venv/bin/python run.py`` does not, and the recon legs silently skip
-# themselves. Put it on PATH before any engine is imported.
-_SCRIPTS_DIR = sysconfig.get_path("scripts")
-if _SCRIPTS_DIR and os.path.isdir(_SCRIPTS_DIR):
-    _path_parts = os.environ.get("PATH", "").split(os.pathsep)
-    if _SCRIPTS_DIR not in _path_parts:
-        os.environ["PATH"] = os.pathsep.join([_SCRIPTS_DIR] + [p for p in _path_parts if p])
+# so the tool directories have to be on PATH before any engine module is
+# imported — and that has to happen for every entry point, not only the
+# launcher: the installed console script and ``python -m spyglass_pro``
+# never execute run.py. One list lives in ``spyglass_pro.paths`` so a
+# pipx-installed engine cannot be visible to one start path and invisible
+# to another.
+augment_path()
 
 # Bounded pool: a handful of concurrent heavy scans is plenty — a
 # username sweep across sherlock/maigret, a breach check, a browser

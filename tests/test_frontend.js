@@ -989,6 +989,18 @@ const targetFlowTest = (async function () {
     sandbox.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
   }
 
+  console.log('== the leg cap comes from the server ==');
+  {
+    const realMax = sandbox.SOCIAL_MAX_LEGS;
+    sandbox.SOCIAL_MAX_LEGS = 0;
+    check('an unknown cap blocks nothing locally',
+      sandbox.legCapReached(99) === false);
+    sandbox.SOCIAL_MAX_LEGS = 3;
+    check('the cap blocks exactly at the limit',
+      sandbox.legCapReached(2) === false && sandbox.legCapReached(3) === true);
+    sandbox.SOCIAL_MAX_LEGS = realMax;
+  }
+
   console.log('== investigation legs are pairs, not fields ==');
   {
     const row = (platform, handle) => ({

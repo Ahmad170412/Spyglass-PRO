@@ -427,6 +427,10 @@ def api_status():
                        "label": "Social harness"},
         },
         "platforms": platforms,
+        # The UI stops adding leg rows here instead of hardcoding six: the
+        # server already rejects the seventh leg, so a client-side copy of
+        # the number is a second source of truth that drifts silently.
+        "max_social_legs": runner._MAX_SOCIAL_LEGS,
         "tools": tools,
         "missing_tools": sorted(name for name, found in tools.items() if not found),
         "degraded": _degraded(tools),

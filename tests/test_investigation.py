@@ -242,6 +242,21 @@ class RunnerInputTest(unittest.TestCase):
         self.assertEqual(r["normalized"]["target"], "@analyst (x), @analyst (keybase)")
         self.assertTrue(any("no anchor input" in line for line in r["progress"]))
 
+    def test_the_ui_cap_is_published_and_is_the_enforced_one(self):
+        """The dashboard used to hardcode six. It now reads the number off
+        /api/status, so the published cap must be the cap the payload walk
+        actually applies — otherwise one of them silently drifts."""
+        from spyglass_pro import runner
+        from spyglass_pro.app import app
+        data = app.test_client().get("/api/status").get_json()
+        self.assertEqual(data["max_social_legs"], runner._MAX_SOCIAL_LEGS)
+        legs = [{"platform": "x", "handle": f"user{i}"}
+                for i in range(runner._MAX_SOCIAL_LEGS + 1)]
+        specs, rejected = runner._social_legs_payload({"social": legs})
+        self.assertEqual(len(specs), runner._MAX_SOCIAL_LEGS)
+        self.assertTrue(any("at most" in note for note in rejected),
+                        "dropping the extra leg must be stated, not silent")
+
     def test_a_leg_with_no_handle_cannot_satisfy_the_two_leg_gate(self):
         from spyglass_pro import runner
         r = runner.run_investigate({
