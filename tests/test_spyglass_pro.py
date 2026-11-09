@@ -22,7 +22,7 @@ from unittest import mock
 import helpers  # noqa: F401  — puts spyglass_pro/modules on sys.path
 
 import spyglass_pro.auth as auth_mod
-from spyglass_pro import runner
+from spyglass_pro import case_store, runner
 from spyglass_pro.app import _mask_proxy, _validate_proxy, app, bind_config
 from spyglass_pro.app import run as app_run
 
@@ -789,7 +789,8 @@ class LegacyLensCaseTest(unittest.TestCase):
         panel down — the endpoint returns an empty list, not a 500."""
         with mock.patch.object(self._store, "_get_conn",
                                side_effect=sqlite3.DatabaseError("corrupt")):
-            self.assertEqual(runner._lens_cases(10), [])
+            self.assertEqual(case_store._lens_cases(10), [])
+            # And the merged list, which is what the endpoint returns.
             self.assertEqual(runner.list_cases(), [])
 
 
