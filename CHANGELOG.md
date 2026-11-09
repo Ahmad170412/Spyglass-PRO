@@ -5,6 +5,34 @@ the check counts quoted below are what the suite prints on a clean run.
 Versions are read from `spyglass_pro/version.py` / `pyproject.toml`; those two
 may not disagree (a pinning test fails if they do).
 
+## Unreleased
+
+**Structural split, no behaviour change.**
+
+- **The dashboard is eight scripts, not one 3,641-line file.** `app.js` had
+  grown to 174 globals, so every panel edit touched a file where five other
+  panels could break. It is now `core`, `scan`, `render`, `settings`,
+  `cases`, `burner`, `social` and the wiring in `app.js` last — plain
+  `<script>` tags in dependency order, no build step. The split was taken by
+  line range over the existing section banners and checked byte-identical by
+  concatenation, so the only change is where the functions live.
+- **`app.py` lost its non-routing half.** `bind_config` and the proxy rules
+  moved to `config.py`, the token/Host/Origin gate and its failure throttle
+  to `auth.py`, which `app.py` registers with one call. Routes stay in
+  `app.py`: 1,111 → 849 lines.
+- **`runner.py` lost the case store.** List, delete and the entity-index
+  queries moved to `case_store.py`; the one-line error formatter to
+  `errors.py` so the store does not import the runner that imports it.
+  `runner` re-exports the five names the routes call, so no call site moved.
+  The job and social sections stay until their patch sites are migrated —
+  the suite mocks `runner.run_social`, `submit_job` and the queue counters
+  directly, and moving those first would leave tests green while patching a
+  name nothing calls.
+- **The suite follows the files.** `node --check` runs on every dashboard
+  script, the script order is read from `index.html` rather than repeated in
+  the tests, and a check fails if any global is declared in two files or if
+  `app.js` stops loading last.
+
 ## 1.7.0 — 2026-11-06
 
 **X returns as a keyless source — through the endpoint that actually works.**
@@ -198,7 +226,7 @@ every remote value, and the absence of `eval`, `new Function`,
 
 Verified live against `@jack`: profile, 40 posts, ISO join date, the
 bio t.co/expansion duplicate collapsed to one link, both lists walled.
-`tests/run_tests.py` — **793 checks, 0 failed** (was 718); `ruff` and `mypy`
+`tests/run_tests.py` — **803 checks, 0 failed** (was 718); `ruff` and `mypy`
 clean.
 
 ## 1.6.2 — 2026-11-08
