@@ -14,6 +14,7 @@ Run:  .venv/bin/python tests/run_tests.py
 """
 
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -83,19 +84,31 @@ def run_cases_ui():
         return 0, 0
 
     total = failed = 0
-    app_js = TESTS_DIR.parent / "spyglass_pro" / "static" / "js" / "app.js"
-    # Node writes UTF-8; subprocess.run(text=True) without an encoding
-    # decodes with the platform codec (cp1252 on default Windows), so a
-    # non-ASCII byte in tool output would crash the runner while reporting it.
-    check = subprocess.run([node, "--check", str(app_js)], capture_output=True,
-                           text=True, encoding="utf-8", errors="replace")
-    if check.returncode == 0:
-        print("  [PASS] node --check app.js")
-    else:
-        print("  [FAIL] node --check app.js")
-        sys.stdout.write(check.stderr)
+    # Every dashboard script, in the order the page loads them. The list is
+    # read from the template rather than repeated here: the suite and the
+    # page must exercise the same files, or the split becomes a place for a
+    # syntax error to hide in a file nobody checks.
+    template = TESTS_DIR.parent / "spyglass_pro" / "templates" / "index.html"
+    sources = re.findall(r'<script src="/static/js/([\w.-]+)"',
+                         template.read_text(encoding="utf-8"))
+    if not sources:
+        print("  [FAIL] no dashboard scripts found in index.html")
+        total += 1
         failed += 1
-    total += 1
+    for name in sources:
+        path = TESTS_DIR.parent / "spyglass_pro" / "static" / "js" / name
+        # Node writes UTF-8; subprocess.run(text=True) without an encoding
+        # decodes with the platform codec (cp1252 on default Windows), so a
+        # non-ASCII byte in tool output would crash the runner while reporting it.
+        check = subprocess.run([node, "--check", str(path)], capture_output=True,
+                               text=True, encoding="utf-8", errors="replace")
+        if check.returncode == 0:
+            print(f"  [PASS] node --check {name}")
+        else:
+            print(f"  [FAIL] node --check {name}")
+            sys.stdout.write(check.stderr)
+            failed += 1
+        total += 1
 
     script = TESTS_DIR / "test_frontend.js"
     proc = subprocess.run([node, str(script)], capture_output=True,

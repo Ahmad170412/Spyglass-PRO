@@ -14,10 +14,25 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const APP_JS = path.join(__dirname, '..', 'spyglass_pro', 'static', 'js', 'app.js');
+const STATIC_DIR = path.join(__dirname, '..', 'spyglass_pro', 'static');
+const TEMPLATE = path.join(__dirname, '..', 'spyglass_pro', 'templates', 'index.html');
 
-/* app.js touches the DOM at load time (token bootstrap + DOMContentLoaded
- * wiring), so hand it just enough of a browser to evaluate. */
+/* The dashboard is no longer one file: each panel has its own script, and
+ * they share one global scope exactly as the browser loads them. The order
+ * is read from the template rather than repeated here — a hardcoded list
+ * would let the suite exercise a different order than the page, which is
+ * the one thing this harness must never do. */
+function scriptSources() {
+  const html = fs.readFileSync(TEMPLATE, 'utf8');
+  const found = [...html.matchAll(/<script src="\/static\/js\/([\w.-]+)"/g)];
+  if (!found.length) throw new Error('no dashboard scripts found in index.html');
+  return found.map((match) => match[1]);
+}
+
+const SCRIPTS = scriptSources();
+
+/* The scripts touch the DOM at load time (token bootstrap + DOMContentLoaded
+ * wiring), so hand them just enough of a browser to evaluate. */
 const sandbox = {
   window: { location: { search: '', pathname: '/' }, prompt: () => null },
   document: {
@@ -33,7 +48,10 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(APP_JS, 'utf8'), sandbox, { filename: 'app.js' });
+for (const name of SCRIPTS) {
+  const file = path.join(STATIC_DIR, 'js', name);
+  vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox, { filename: name });
+}
 
 const { escapeHtml, emptyCases, renderCaseDiff, renderCaseTimeline, renderCaseProfile,
         confirmAction, deleteCase, caseRowHtml } = sandbox;
@@ -49,6 +67,24 @@ function check(name, condition, detail) {
     fail += 1;
     console.log('  [FAIL] ' + name + (detail ? ' — ' + detail : ''));
   }
+}
+
+console.log('== the split keeps one owner per global ==');
+{
+  const declared = {};
+  const dupes = [];
+  for (const name of SCRIPTS) {
+    const src = fs.readFileSync(path.join(STATIC_DIR, 'js', name), 'utf8');
+    for (const match of src.matchAll(/^(?:var|function)\s+([A-Za-z_$][\w$]*)/gm)) {
+      const symbol = match[1];
+      if (declared[symbol]) dupes.push(symbol + ' in ' + declared[symbol] + ' and ' + name);
+      else declared[symbol] = name;
+    }
+  }
+  check('every global has exactly one declaring file', dupes.length === 0,
+    dupes.join(', '));
+  check('the page loads more than one dashboard script', SCRIPTS.length >= 2,
+    SCRIPTS.join(', '));
 }
 
 console.log('== empty states name the filter ==');

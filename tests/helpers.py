@@ -43,3 +43,30 @@ for _token_var in ("GITHUB_TOKEN", "GITLAB_TOKEN"):
 def imp(name: str = ""):
     """Import a module inside the vendored spyglass_osint package."""
     return importlib.import_module("spyglass_osint" if not name else f"spyglass_osint.{name}")
+
+
+def dashboard_scripts():
+    """The dashboard's JS files, in the order the template loads them.
+
+    The panels are separate scripts sharing one global scope, so a test that
+    reads "the dashboard JS" has to read all of them, in load order. The
+    order comes from ``index.html`` rather than a list repeated here: a
+    second copy would let the suite examine a file the page never loads, or
+    the same file in a different order.
+    """
+    import re
+
+    template = os.path.join(_ROOT, "spyglass_pro", "templates", "index.html")
+    with open(template, encoding="utf-8") as handle:
+        names = re.findall(r'<script src="/static/js/([\w.-]+)"', handle.read())
+    base = os.path.join(_ROOT, "spyglass_pro", "static", "js")
+    return [(name, os.path.join(base, name)) for name in names]
+
+
+def dashboard_js():
+    """Every dashboard script concatenated in load order."""
+    parts = []
+    for _name, path in dashboard_scripts():
+        with open(path, encoding="utf-8") as handle:
+            parts.append(handle.read())
+    return "\n".join(parts)

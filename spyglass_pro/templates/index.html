@@ -471,6 +471,17 @@
 <!-- Toast Container -->
 <div class="toast-container" id="toastContainer"></div>
 
+<!-- One file per panel, loaded as plain scripts in dependency order (no
+     build step). app.js is last: its wiring runs at load and calls into
+     every other file. The frontend test harness reads this list, so the
+     order here is the order the suite exercises. -->
+<script src="/static/js/core.js"></script>
+<script src="/static/js/scan.js"></script>
+<script src="/static/js/render.js"></script>
+<script src="/static/js/settings.js"></script>
+<script src="/static/js/cases.js"></script>
+<script src="/static/js/burner.js"></script>
+<script src="/static/js/social.js"></script>
 <script src="/static/js/app.js"></script>
 </body>
 </html>

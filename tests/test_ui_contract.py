@@ -13,6 +13,8 @@ import re
 import unittest
 from pathlib import Path
 
+import helpers  # puts spyglass_pro/modules on sys.path, gives the root
+
 _ROOT = Path(__file__).resolve().parents[1]
 
 # Labels in the UI mapped to the query types the server uses.
@@ -28,8 +30,10 @@ _LABEL_TO_QTYPE = {
 class ToolGridContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.js = (_ROOT / "spyglass_pro" / "static" / "js" / "app.js").read_text(
-            encoding="utf-8")
+        # The panels are separate scripts now, so the contract is checked
+        # against all of them: a table moved to another file still has to
+        # agree with the server.
+        cls.js = helpers.dashboard_js()
 
     def test_tool_rows_cover_every_server_leg(self):
         """Every query type the server can degrade has a UI row with the
@@ -96,13 +100,24 @@ class TemplateStructureTest(unittest.TestCase):
             encoding="utf-8")
 
     def test_single_document(self):
-        """One doctype, one ``</html>``, one app.js script tag — a second
-        copy anywhere means handlers and init run more than once."""
+        """One doctype, one ``</html>``, one tag per script — a duplicate
+        anywhere means handlers and init run more than once."""
         for marker in ("<!DOCTYPE", "</html>", "</body>"):
             self.assertEqual(self.html.count(marker), 1,
                              f"expected exactly one {marker}")
-        self.assertEqual(self.html.count("src=\"/static/js/app.js\""), 1,
-                         "app.js must load exactly once")
+        names = [name for name, _path in helpers.dashboard_scripts()]
+        self.assertTrue(names, "the template must load the dashboard scripts")
+        for name in names:
+            self.assertEqual(self.html.count(f'src="/static/js/{name}"'), 1,
+                             f"{name} must load exactly once")
+
+    def test_app_js_is_the_last_script(self):
+        """app.js runs its wiring at load and calls into every panel file,
+        so it must come after them — a reorder produces ReferenceError at
+        load, which a browser reports and a reader of the template misses."""
+        names = [name for name, _path in helpers.dashboard_scripts()]
+        self.assertEqual(names[-1], "app.js",
+                         f"app.js must load last, found {names}")
 
     def test_ids_are_unique(self):
         """Duplicate ids are invalid HTML: listeners, ``label[for]`` and

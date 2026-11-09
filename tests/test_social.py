@@ -10,14 +10,14 @@ key produces a blank cell, not an exception.
 import os
 import re
 import unittest
-from pathlib import Path
 
 import helpers  # puts spyglass_pro/modules on sys.path; also gives us the repo root
 
 from spyglass_pro.social import registry, report, schema
 from spyglass_pro.social.platforms import instagram
 
-_APP_JS = Path(helpers._ROOT) / "spyglass_pro" / "static" / "js" / "app.js"
+# The dashboard is split per panel; the field list may live in any of them,
+# so the mirror test reads them all, in the order the page loads them.
 _FIELD_ENTRY = re.compile(
     r"key:\s*'(?P<key>[^']+)',\s*label:\s*'(?P<label>[^']+)',\s*type:\s*'(?P<type>[^']+)'"
 )
@@ -72,9 +72,9 @@ class FrontendSchemaMirrorTest(unittest.TestCase):
     """
 
     def _js_fields(self):
-        source = _APP_JS.read_text(encoding="utf-8")
+        source = helpers.dashboard_js()
         block = re.search(r"var SOCIAL_FIELDS = \[(?P<body>.*?)\];", source, re.S)
-        self.assertIsNotNone(block, "SOCIAL_FIELDS not found in app.js — renamed?")
+        self.assertIsNotNone(block, "SOCIAL_FIELDS not found in the dashboard JS — renamed?")
         return [(m.group("key"), m.group("label"), m.group("type"))
                 for m in _FIELD_ENTRY.finditer(block.group("body"))]
 
