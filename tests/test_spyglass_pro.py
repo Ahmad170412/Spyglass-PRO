@@ -21,7 +21,7 @@ from unittest import mock
 
 import helpers  # noqa: F401  — puts spyglass_pro/modules on sys.path
 
-import spyglass_pro.app as app_mod
+import spyglass_pro.auth as auth_mod
 from spyglass_pro import runner
 from spyglass_pro.app import _mask_proxy, _validate_proxy, app, bind_config
 from spyglass_pro.app import run as app_run
@@ -125,10 +125,10 @@ class TokenGateTest(unittest.TestCase):
                                environ_base=self.REMOTE if base is None else base)
 
     def test_remote_guesses_are_throttled(self):
-        app_mod._AUTH_FAILURES.clear()
-        self.addCleanup(app_mod._AUTH_FAILURES.clear)
+        auth_mod._AUTH_FAILURES.clear()
+        self.addCleanup(auth_mod._AUTH_FAILURES.clear)
         with mock.patch.dict(os.environ, {"SPYGLASS_PRO_TOKEN": "s3cret"}):
-            for _ in range(app_mod._AUTH_MAX_FAILURES):
+            for _ in range(auth_mod._AUTH_MAX_FAILURES):
                 self.assertEqual(self._attempt("nope").status_code, 401)
             self.assertEqual(self._attempt("nope").status_code, 429)
             # The door stays shut until the window passes — that includes a
@@ -136,22 +136,22 @@ class TokenGateTest(unittest.TestCase):
             self.assertEqual(self._attempt("s3cret").status_code, 429)
 
     def test_loopback_is_never_throttled(self):
-        app_mod._AUTH_FAILURES.clear()
-        self.addCleanup(app_mod._AUTH_FAILURES.clear)
+        auth_mod._AUTH_FAILURES.clear()
+        self.addCleanup(auth_mod._AUTH_FAILURES.clear)
         with mock.patch.dict(os.environ, {"SPYGLASS_PRO_TOKEN": "s3cret"}):
-            for _ in range(app_mod._AUTH_MAX_FAILURES * 3):
+            for _ in range(auth_mod._AUTH_MAX_FAILURES * 3):
                 self.assertEqual(self._attempt("nope", base={}).status_code, 401)
             self.assertEqual(self._attempt("s3cret", base={}).status_code, 200)
 
     def test_a_correct_token_clears_the_count(self):
-        app_mod._AUTH_FAILURES.clear()
-        self.addCleanup(app_mod._AUTH_FAILURES.clear)
+        auth_mod._AUTH_FAILURES.clear()
+        self.addCleanup(auth_mod._AUTH_FAILURES.clear)
         with mock.patch.dict(os.environ, {"SPYGLASS_PRO_TOKEN": "s3cret"}):
-            for _ in range(app_mod._AUTH_MAX_FAILURES - 1):
+            for _ in range(auth_mod._AUTH_MAX_FAILURES - 1):
                 self.assertEqual(self._attempt("nope").status_code, 401)
             self.assertEqual(self._attempt("s3cret").status_code, 200)
             # The budget is refilled, not merely paused.
-            for _ in range(app_mod._AUTH_MAX_FAILURES - 1):
+            for _ in range(auth_mod._AUTH_MAX_FAILURES - 1):
                 self.assertEqual(self._attempt("nope").status_code, 401)
             self.assertEqual(self._attempt("nope").status_code, 401)
 
