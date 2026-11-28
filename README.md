@@ -548,7 +548,8 @@ of the run.
 .venv/bin/python tests/run_tests.py
 ```
 
-**804 offline checks** — the vendored engines' own suites plus the merge layer(API surface, auth gate, request-origin gate, proxy validation and masking,
+**805 offline checks** — the vendored engines' own suites plus the merge layer
+(API surface, auth gate, request-origin gate, proxy validation and masking,
 job pool, target validation, the exposure boundary, identity resolution, the
 vault, entity encryption, case queries, cross-platform filename and decoding
 behaviour) and the node-checked dashboard JS. No network, no browser, finishes
@@ -582,7 +583,7 @@ bug:
 ```
 run.py                     dev entry point
 scripts/install_tools.py   idempotent CLI-engine installer
-tests/                     804 offline checks (run_tests.py)
+tests/                     805 offline checks (run_tests.py)
 assets/logo.svg            README logo
 docs/screenshots/          dashboard screenshots (README)
 spyglass_pro/
